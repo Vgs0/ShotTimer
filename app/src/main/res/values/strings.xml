@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="app_name">ShotTimer</string>
-    <string name="service_description">Executes a timed touch-and-release gesture at a chosen screen location.</string>
-</resources>
