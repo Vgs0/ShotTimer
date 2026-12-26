@@ -14,6 +14,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
@@ -60,6 +61,8 @@ class ShotTimerService : AccessibilityService() {
         const val MIN_TARGET_SIZE_DP = 56
         const val MAX_TARGET_SIZE_DP = 160
 
+        private const val PRE_DISPATCH_DELAY_MS = 55L
+
         @Volatile
         var instance: ShotTimerService? = null
             private set
@@ -101,7 +104,12 @@ class ShotTimerService : AccessibilityService() {
     private var autoDetectEnabled = false
     private var isTiroVisible = false
     private var isFiring = false
+    private var shotDispatchStartMs = 0L
+
     private var pendingShotRunnable: Runnable? = null
+    private var badgeFlashText: String? = null
+    private var badgeFlashColor: String? = null
+    private var clearFlashRunnable: Runnable? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -205,6 +213,9 @@ class ShotTimerService : AccessibilityService() {
             .apply()
 
         targetView?.let { tv ->
+            if (!isFiring) {
+                tv.visibility = View.VISIBLE
+            }
             targetParams.x = tx
             targetParams.y = ty
             safeUpdateLayout(tv, targetParams)
@@ -233,7 +244,7 @@ class ShotTimerService : AccessibilityService() {
 
     fun getTargetCircleForDetection(): TargetCircle? {
         val tv = targetView ?: return null
-        if (tv.width <= 0 || tv.height <= 0) return null
+        if (tv.visibility != View.VISIBLE || tv.width <= 0 || tv.height <= 0) return null
         val loc = IntArray(2)
         tv.getLocationOnScreen(loc)
         val radius = minOf(tv.width, tv.height) / 2f
@@ -483,7 +494,7 @@ class ShotTimerService : AccessibilityService() {
         return View.OnTouchListener { _, event ->
             if (!isTargetLocked) {
                 // Alignment mode: drag circle over TIRO button
-                when (event.action) {
+                when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         startX = targetParams.x
                         startY = targetParams.y
@@ -508,8 +519,8 @@ class ShotTimerService : AccessibilityService() {
                 }
             } else {
                 // Locked + armed over TIRO: quick tap triggers the timed shot
-                when (event.action) {
-                    MotionEvent.ACTION_DOWN -> true
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> !isFiring
                     MotionEvent.ACTION_UP -> {
                         if (autoDetectEnabled && isTiroVisible && !isFiring) {
                             fireShot()
@@ -540,24 +551,58 @@ class ShotTimerService : AccessibilityService() {
             else -> false
         }
 
+        val desiredVisibility = if (isFiring) View.GONE else View.VISIBLE
+        val visibilityChanged = tv.visibility != desiredVisibility
+        if (visibilityChanged) {
+            tv.visibility = desiredVisibility
+        }
+
         val currentlyTouchable =
             (targetParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
-        if (currentlyTouchable != shouldBeTouchable) {
+        val flagsChanged = currentlyTouchable != shouldBeTouchable
+        if (flagsChanged) {
             targetParams.flags = if (shouldBeTouchable) {
                 targetParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
             } else {
                 targetParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             }
+        }
+
+        if (flagsChanged || visibilityChanged) {
             safeUpdateLayout(tv, targetParams)
         }
         tv.invalidate()
         updateAutoBadge()
     }
 
+    private fun flashBadge(text: String, color: String, durationMs: Long) {
+        clearFlashRunnable?.let { mainHandler.removeCallbacks(it) }
+        badgeFlashText = text
+        badgeFlashColor = color
+        val runnable = Runnable {
+            badgeFlashText = null
+            badgeFlashColor = null
+            clearFlashRunnable = null
+            updateAutoBadge()
+        }
+        clearFlashRunnable = runnable
+        mainHandler.postDelayed(runnable, durationMs)
+    }
+
+    private fun clearBadgeFlash() {
+        clearFlashRunnable?.let { mainHandler.removeCallbacks(it) }
+        clearFlashRunnable = null
+        badgeFlashText = null
+        badgeFlashColor = null
+    }
+
     private fun updateAutoBadge() {
         val badge = autoBadge ?: return
+        val flashText = badgeFlashText
+        val flashColor = badgeFlashColor
         val (label, color) = when {
-            isFiring -> "HOLD" to "#D97706"
+            isFiring -> (if (isHoldMode) "HOLD" else "TAP") to "#D97706"
+            flashText != null && flashColor != null -> flashText to flashColor
             !autoDetectEnabled -> "OFF" to "#4B5563"
             !isTargetLocked -> "ALIGN" to "#0284C7"
             isTiroVisible -> "TIRO" to "#16A34A"
@@ -592,8 +637,9 @@ class ShotTimerService : AccessibilityService() {
         val cx = circle.cx.coerceAtLeast(1f)
         val cy = circle.cy.coerceAtLeast(1f)
 
-        // Force overlay pass-through BEFORE dispatchGesture so the synthetic touch hits the game
+        // Hide and make overlay pass-through BEFORE dispatchGesture so it can't swallow its own press
         isFiring = true
+        clearBadgeFlash()
         setShootButtonColor("#D97706")
         applyTargetTouchState()
 
@@ -602,10 +648,15 @@ class ShotTimerService : AccessibilityService() {
             dispatchShotGesture(cx, cy)
         }
         pendingShotRunnable = runnable
-        mainHandler.postDelayed(runnable, 20L)
+        mainHandler.postDelayed(runnable, PRE_DISPATCH_DELAY_MS)
     }
 
     private fun dispatchShotGesture(cx: Float, cy: Float) {
+        if (targetView == null) {
+            finishShotState()
+            return
+        }
+
         val gesture = if (isHoldMode) {
             val path = Path().apply { moveTo(cx, cy) }
             GestureDescription.Builder()
@@ -622,14 +673,19 @@ class ShotTimerService : AccessibilityService() {
                 .build()
         }
 
+        shotDispatchStartMs = SystemClock.elapsedRealtime()
         val accepted = dispatchGesture(
             gesture,
             object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
+                    val elapsed = SystemClock.elapsedRealtime() - shotDispatchStartMs
+                    flashBadge("OK $elapsed", "#0D9488", 650L)
                     finishShotState()
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
+                    val elapsed = SystemClock.elapsedRealtime() - shotDispatchStartMs
+                    flashBadge("C $elapsed", "#E11D48", 1200L)
                     finishShotState()
                 }
             },
@@ -637,6 +693,7 @@ class ShotTimerService : AccessibilityService() {
         )
 
         if (!accepted) {
+            flashBadge("REJ", "#DC2626", 1200L)
             finishShotState()
         }
     }
@@ -650,6 +707,7 @@ class ShotTimerService : AccessibilityService() {
     private fun cancelPendingShot() {
         pendingShotRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingShotRunnable = null
+        clearBadgeFlash()
         isFiring = false
     }
 
@@ -700,7 +758,7 @@ class ShotTimerService : AccessibilityService() {
         var touchX = 0f
         var touchY = 0f
         return View.OnTouchListener { _, event ->
-            when (event.action) {
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     startX = params.x
                     startY = params.y
