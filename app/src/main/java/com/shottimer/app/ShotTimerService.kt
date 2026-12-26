@@ -20,11 +20,13 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.abs
 
 class ShotTimerService : AccessibilityService() {
 
@@ -56,6 +58,7 @@ class ShotTimerService : AccessibilityService() {
         const val KEY_TARGET_SIZE_DP = "target_size_dp"
         const val KEY_BAR_X = "bar_x"
         const val KEY_BAR_Y = "bar_y"
+        const val KEY_BAR_COLLAPSED = "bar_collapsed"
 
         const val DEFAULT_TARGET_SIZE_DP = 96
         const val MIN_TARGET_SIZE_DP = 56
@@ -82,6 +85,9 @@ class ShotTimerService : AccessibilityService() {
     private lateinit var windowManager: WindowManager
 
     private var controlView: LinearLayout? = null
+    private var topRow: LinearLayout? = null
+    private var presetRow: LinearLayout? = null
+    private var bottomRow: LinearLayout? = null
     private var targetView: TargetRingView? = null
     private lateinit var controlParams: WindowManager.LayoutParams
     private lateinit var targetParams: WindowManager.LayoutParams
@@ -92,6 +98,8 @@ class ShotTimerService : AccessibilityService() {
     private var lockBtn: Button? = null
     private var sizeDownBtn: Button? = null
     private var sizeUpBtn: Button? = null
+    private var collapseBtn: Button? = null
+    private var closeBtn: Button? = null
     private var shootBtn: Button? = null
     private val presetButtons = mutableMapOf<ShotPreset, Button>()
 
@@ -100,6 +108,7 @@ class ShotTimerService : AccessibilityService() {
     private var durationMs = 480L
     private var targetSizeDp = DEFAULT_TARGET_SIZE_DP
     private var isHoldMode = true
+    private var isCollapsed = false
     private var isTargetLocked = false
     private var autoDetectEnabled = false
     private var isTiroVisible = false
@@ -118,6 +127,7 @@ class ShotTimerService : AccessibilityService() {
         targetSizeDp = prefs.getInt(KEY_TARGET_SIZE_DP, DEFAULT_TARGET_SIZE_DP)
             .coerceIn(MIN_TARGET_SIZE_DP, MAX_TARGET_SIZE_DP)
         isHoldMode = prefs.getBoolean(KEY_IS_HOLD_MODE, true)
+        isCollapsed = prefs.getBoolean(KEY_BAR_COLLAPSED, false)
     }
 
     override fun onServiceConnected() {
@@ -255,8 +265,8 @@ class ShotTimerService : AccessibilityService() {
         )
     }
 
-    private fun computeDefaultTargetTopLeft(sizePx: Int): Pair<Int, Int> {
-        val (w, h) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+    private fun getScreenSize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val b = windowManager.maximumWindowMetrics.bounds
             b.width() to b.height()
         } else {
@@ -265,6 +275,10 @@ class ShotTimerService : AccessibilityService() {
             windowManager.defaultDisplay.getRealMetrics(m)
             m.widthPixels to m.heightPixels
         }
+    }
+
+    private fun computeDefaultTargetTopLeft(sizePx: Int): Pair<Int, Int> {
+        val (w, h) = getScreenSize()
         val tx = (w * 0.915f - sizePx / 2f).toInt().coerceIn(0, (w - sizePx).coerceAtLeast(0))
         val ty = (h * 0.715f - sizePx / 2f).toInt().coerceIn(0, (h - sizePx).coerceAtLeast(0))
         return tx to ty
@@ -308,7 +322,7 @@ class ShotTimerService : AccessibilityService() {
         target.setOnTouchListener(createTargetTouchListener(target))
         targetView = target
 
-        // 2. Compact floating control bar
+        // 2. Collapsible floating control bar (collapses to pill-only chip with no grip)
         controlParams = makeOverlayParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -319,27 +333,8 @@ class ShotTimerService : AccessibilityService() {
 
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#CC111827"))
-                cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), Color.parseColor("#44FFFFFF"))
-            }
         }
-
-        // Top row: drag handle, auto status badge, mode toggle, ms readout, lock, close
-        val topRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val dragHandle = TextView(this).apply {
-            text = "⋮⋮"
-            textSize = 16f
-            setTextColor(Color.parseColor("#9CA3AF"))
-            setPadding(dp(4), dp(2), dp(6), dp(2))
-        }
-        dragHandle.setOnTouchListener(
+        bar.setOnTouchListener(
             makeDragListener(
                 bar,
                 controlParams,
@@ -348,22 +343,29 @@ class ShotTimerService : AccessibilityService() {
                 }
             )
         )
-        topRow.addView(dragHandle)
+
+        // Top row: live pill (tap to fold/unfold, drag to move), mode, ms, size, lock, collapse, close
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
 
         autoBadge = TextView(this).apply {
-            textSize = 10f
+            isSingleLine = true
+            maxLines = 1
+            gravity = Gravity.CENTER
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            setPadding(dp(6), dp(3), dp(6), dp(3))
         }
-        topRow.addView(autoBadge, smallLp(4))
+        autoBadge?.setOnTouchListener(createPillTouchListener(bar))
+        top.addView(autoBadge, smallLp(4))
 
         modeBtn = makeSmallButton(if (isHoldMode) "HOLD" else "TAP", "#2563EB") {
             isHoldMode = !isHoldMode
             prefs.edit().putBoolean(KEY_IS_HOLD_MODE, isHoldMode).apply()
             modeBtn?.text = if (isHoldMode) "HOLD" else "TAP"
         }
-        topRow.addView(modeBtn, smallLp(4))
+        top.addView(modeBtn, smallLp(4))
 
         msText = TextView(this).apply {
             text = "$durationMs ms"
@@ -372,30 +374,38 @@ class ShotTimerService : AccessibilityService() {
             setTextColor(Color.WHITE)
             setPadding(dp(4), 0, dp(4), 0)
         }
-        topRow.addView(msText)
+        top.addView(msText)
 
         sizeDownBtn = makeSmallButton("Sz-", "#374151") {
             adjustTargetSize(-6)
         }
-        topRow.addView(sizeDownBtn, smallLp(3))
+        top.addView(sizeDownBtn, smallLp(3))
 
         sizeUpBtn = makeSmallButton("Sz+", "#374151") {
             adjustTargetSize(6)
         }
-        topRow.addView(sizeUpBtn, smallLp(4))
+        top.addView(sizeUpBtn, smallLp(4))
 
         lockBtn = makeSmallButton("LOCK", "#D97706") {
             toggleTargetLock()
         }
-        topRow.addView(lockBtn, smallLp(4))
+        top.addView(lockBtn, smallLp(4))
 
-        val closeBtn = makeSmallButton("×", "#4B5563") {
+        collapseBtn = makeSmallButton("−", "#4B5563") {
+            if (!isCollapsed) {
+                toggleCollapsed()
+            }
+        }
+        top.addView(collapseBtn, smallLp(3))
+
+        closeBtn = makeSmallButton("×", "#4B5563") {
             hideOverlay()
         }
-        topRow.addView(closeBtn, smallLp(0))
+        top.addView(closeBtn, smallLp(0))
 
+        topRow = top
         bar.addView(
-            topRow,
+            top,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -403,7 +413,7 @@ class ShotTimerService : AccessibilityService() {
         )
 
         // Preset row: 3PT, Mid, Free Throw
-        val presetRow = LinearLayout(this).apply {
+        val presetsContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
@@ -418,12 +428,13 @@ class ShotTimerService : AccessibilityService() {
                 setPadding(dp(10), dp(6), dp(10), dp(6))
             }
             presetButtons[preset] = btn
-            presetRow.addView(btn, smallLp(endMargin))
+            presetsContainer.addView(btn, smallLp(endMargin))
         }
         updatePresetButtons()
 
+        presetRow = presetsContainer
         bar.addView(
-            presetRow,
+            presetsContainer,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -431,14 +442,14 @@ class ShotTimerService : AccessibilityService() {
         )
 
         // Bottom row: -10, -1, +1, +10, SHOOT
-        val bottomRow = LinearLayout(this).apply {
+        val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
         val steps = listOf("-10" to -10L, "-1" to -1L, "+1" to 1L, "+10" to 10L)
         for ((label, delta) in steps) {
-            bottomRow.addView(
+            bottom.addView(
                 makeSmallButton(label, "#374151") { applyDuration(durationMs + delta) },
                 smallLp(4)
             )
@@ -450,14 +461,15 @@ class ShotTimerService : AccessibilityService() {
             setPadding(dp(14), dp(6), dp(14), dp(6))
             setTypeface(null, Typeface.BOLD)
         }
-        bottomRow.addView(shootBtn, smallLp(0))
+        bottom.addView(shootBtn, smallLp(0))
 
-        bar.addView(bottomRow)
+        bottomRow = bottom
+        bar.addView(bottom)
         controlView = bar
 
+        applyCollapsedState()
         windowManager.addView(target, targetParams)
         windowManager.addView(bar, controlParams)
-        updateAutoBadge()
     }
 
     private fun hideOverlay() {
@@ -476,14 +488,156 @@ class ShotTimerService : AccessibilityService() {
         }
         targetView = null
         controlView = null
+        topRow = null
+        presetRow = null
+        bottomRow = null
         msText = null
         autoBadge = null
         modeBtn = null
         lockBtn = null
         sizeDownBtn = null
         sizeUpBtn = null
+        collapseBtn = null
+        closeBtn = null
         shootBtn = null
         presetButtons.clear()
+    }
+
+    private fun toggleCollapsed() {
+        isCollapsed = !isCollapsed
+        prefs.edit().putBoolean(KEY_BAR_COLLAPSED, isCollapsed).apply()
+        applyCollapsedState()
+    }
+
+    private fun applyCollapsedState() {
+        val bar = controlView ?: return
+        val expandedVisibility = if (isCollapsed) View.GONE else View.VISIBLE
+        val sizeVisibility = if (isCollapsed || isTargetLocked) View.GONE else View.VISIBLE
+
+        modeBtn?.visibility = expandedVisibility
+        msText?.visibility = expandedVisibility
+        sizeDownBtn?.visibility = sizeVisibility
+        sizeUpBtn?.visibility = sizeVisibility
+        lockBtn?.visibility = expandedVisibility
+        collapseBtn?.visibility = expandedVisibility
+        closeBtn?.visibility = expandedVisibility
+        presetRow?.visibility = expandedVisibility
+        bottomRow?.visibility = expandedVisibility
+
+        (topRow?.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+            lp.bottomMargin = if (isCollapsed) 0 else dp(6)
+            topRow?.layoutParams = lp
+        }
+
+        autoBadge?.let { badge ->
+            (badge.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.marginEnd = if (isCollapsed) 0 else dp(4)
+                badge.layoutParams = lp
+            }
+            if (isCollapsed) {
+                badge.textSize = 11f
+                badge.setPadding(dp(12), dp(6), dp(12), dp(6))
+                badge.minWidth = dp(56)
+                badge.minimumWidth = dp(56)
+                badge.minHeight = dp(30)
+                badge.minimumHeight = dp(30)
+            } else {
+                badge.textSize = 10f
+                badge.setPadding(dp(6), dp(3), dp(6), dp(3))
+                badge.minWidth = 0
+                badge.minimumWidth = 0
+                badge.minHeight = 0
+                badge.minimumHeight = 0
+            }
+        }
+
+        if (isCollapsed) {
+            bar.setPadding(0, 0, 0, 0)
+            bar.background = null
+        } else {
+            bar.setPadding(dp(8), dp(6), dp(8), dp(6))
+            bar.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#CC111827"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#44FFFFFF"))
+            }
+        }
+
+        updateAutoBadge()
+
+        if (!isCollapsed) {
+            bar.measure(
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            )
+            val (w, h) = getScreenSize()
+            val maxX = (w - bar.measuredWidth).coerceAtLeast(0)
+            val maxY = (h - bar.measuredHeight).coerceAtLeast(0)
+            controlParams.x = controlParams.x.coerceIn(0, maxX)
+            controlParams.y = controlParams.y.coerceIn(0, maxY)
+        }
+
+        if (bar.isAttachedToWindow) {
+            safeUpdateLayout(bar, controlParams)
+        }
+    }
+
+    private fun createPillTouchListener(bar: View): View.OnTouchListener {
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        var startX = 0
+        var startY = 0
+        var downRawX = 0f
+        var downRawY = 0f
+        var isDragging = false
+
+        return View.OnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = controlParams.x
+                    startY = controlParams.y
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    isDragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!isDragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        isDragging = true
+                    }
+                    if (isDragging) {
+                        controlParams.x = startX + dx.toInt()
+                        controlParams.y = startY + dy.toInt()
+                        safeUpdateLayout(bar, controlParams)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (isDragging) {
+                        prefs.edit()
+                            .putInt(KEY_BAR_X, controlParams.x)
+                            .putInt(KEY_BAR_Y, controlParams.y)
+                            .apply()
+                    } else {
+                        toggleCollapsed()
+                    }
+                    isDragging = false
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (isDragging) {
+                        prefs.edit()
+                            .putInt(KEY_BAR_X, controlParams.x)
+                            .putInt(KEY_BAR_Y, controlParams.y)
+                            .apply()
+                    }
+                    isDragging = false
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     private fun createTargetTouchListener(target: TargetRingView): View.OnTouchListener {
@@ -536,7 +690,7 @@ class ShotTimerService : AccessibilityService() {
     private fun toggleTargetLock() {
         isTargetLocked = !isTargetLocked
         lockBtn?.text = if (isTargetLocked) "MOVE" else "LOCK"
-        val sizeVisibility = if (isTargetLocked) View.GONE else View.VISIBLE
+        val sizeVisibility = if (isTargetLocked || isCollapsed) View.GONE else View.VISIBLE
         sizeDownBtn?.visibility = sizeVisibility
         sizeUpBtn?.visibility = sizeVisibility
         applyTargetTouchState()
@@ -611,7 +765,10 @@ class ShotTimerService : AccessibilityService() {
         badge.text = label
         badge.background = GradientDrawable().apply {
             setColor(Color.parseColor(color))
-            cornerRadius = dp(5).toFloat()
+            cornerRadius = dp(if (isCollapsed) 10 else 5).toFloat()
+            if (isCollapsed) {
+                setStroke(dp(1), Color.parseColor("#88FFFFFF"))
+            }
         }
     }
 
