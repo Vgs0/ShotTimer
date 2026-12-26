@@ -23,9 +23,26 @@ import android.widget.TextView
 
 class ShotTimerService : AccessibilityService() {
 
+    enum class ShotPreset(
+        val key: String,
+        val overlayLabel: String,
+        val displayName: String,
+        val defaultMs: Long
+    ) {
+        THREE_PT("preset_3pt_ms", "3PT", "3PT", 520L),
+        MID("preset_mid_ms", "Mid", "Mid", 450L),
+        FREE_THROW("preset_ft_ms", "Free Throw", "Free Throw", 600L);
+
+        companion object {
+            fun fromKey(key: String?): ShotPreset =
+                entries.firstOrNull { it.key == key } ?: MID
+        }
+    }
+
     companion object {
         const val PREFS_NAME = "shot_timer_prefs"
         const val KEY_DURATION_MS = "duration_ms"
+        const val KEY_ACTIVE_PRESET = "active_preset"
         const val KEY_IS_HOLD_MODE = "is_hold_mode"
         const val KEY_TARGET_X = "target_x"
         const val KEY_TARGET_Y = "target_y"
@@ -35,6 +52,15 @@ class ShotTimerService : AccessibilityService() {
         @Volatile
         var instance: ShotTimerService? = null
             private set
+
+        fun readPresetDuration(prefs: SharedPreferences, preset: ShotPreset): Long {
+            val fallback = if (preset == ShotPreset.MID) {
+                prefs.getLong(KEY_DURATION_MS, preset.defaultMs)
+            } else {
+                preset.defaultMs
+            }
+            return prefs.getLong(preset.key, fallback).coerceIn(20L, 5000L)
+        }
     }
 
     private lateinit var prefs: SharedPreferences
@@ -49,7 +75,10 @@ class ShotTimerService : AccessibilityService() {
     private var modeBtn: Button? = null
     private var lockBtn: Button? = null
     private var shootBtn: Button? = null
+    private val presetButtons = mutableMapOf<ShotPreset, Button>()
 
+    private val presetDurations = mutableMapOf<ShotPreset, Long>()
+    private var activePreset = ShotPreset.MID
     private var durationMs = 450L
     private var isHoldMode = true
     private var isTargetLocked = false
@@ -58,7 +87,7 @@ class ShotTimerService : AccessibilityService() {
     override fun onCreate() {
         super.onCreate()
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        durationMs = prefs.getLong(KEY_DURATION_MS, 450L).coerceIn(20L, 5000L)
+        loadPresetsFromPrefs()
         isHoldMode = prefs.getBoolean(KEY_IS_HOLD_MODE, true)
     }
 
@@ -91,9 +120,30 @@ class ShotTimerService : AccessibilityService() {
         }
     }
 
+    fun syncFromPrefs() {
+        loadPresetsFromPrefs()
+        msText?.text = "$durationMs ms"
+        updatePresetButtons()
+    }
+
+    fun selectPreset(preset: ShotPreset) {
+        activePreset = preset
+        durationMs = presetDurations[preset] ?: preset.defaultMs
+        prefs.edit()
+            .putString(KEY_ACTIVE_PRESET, preset.key)
+            .putLong(KEY_DURATION_MS, durationMs)
+            .apply()
+        msText?.text = "$durationMs ms"
+        updatePresetButtons()
+    }
+
     fun applyDuration(ms: Long) {
         durationMs = ms.coerceIn(20L, 5000L)
-        prefs.edit().putLong(KEY_DURATION_MS, durationMs).apply()
+        presetDurations[activePreset] = durationMs
+        prefs.edit()
+            .putLong(activePreset.key, durationMs)
+            .putLong(KEY_DURATION_MS, durationMs)
+            .apply()
         msText?.text = "$durationMs ms"
     }
 
@@ -119,6 +169,14 @@ class ShotTimerService : AccessibilityService() {
             controlParams.y = by
             safeUpdateLayout(cv, controlParams)
         }
+    }
+
+    private fun loadPresetsFromPrefs() {
+        activePreset = ShotPreset.fromKey(prefs.getString(KEY_ACTIVE_PRESET, null))
+        for (preset in ShotPreset.entries) {
+            presetDurations[preset] = readPresetDuration(prefs, preset)
+        }
+        durationMs = presetDurations[activePreset] ?: activePreset.defaultMs
     }
 
     private fun showOverlay() {
@@ -231,10 +289,41 @@ class ShotTimerService : AccessibilityService() {
         }
         topRow.addView(closeBtn, smallLp(0))
 
-        bar.addView(topRow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(6) })
+        bar.addView(
+            topRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        )
+
+        // Preset row: 3PT, Mid, Free Throw
+        val presetRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        presetButtons.clear()
+        val presets = ShotPreset.entries
+        for ((index, preset) in presets.withIndex()) {
+            val endMargin = if (index < presets.lastIndex) 4 else 0
+            val btn = makeSmallButton(preset.overlayLabel, "#374151") {
+                selectPreset(preset)
+            }.apply {
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+            }
+            presetButtons[preset] = btn
+            presetRow.addView(btn, smallLp(endMargin))
+        }
+        updatePresetButtons()
+
+        bar.addView(
+            presetRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        )
 
         // Bottom row: -10, -1, +1, +10, SHOOT
         val bottomRow = LinearLayout(this).apply {
@@ -280,6 +369,26 @@ class ShotTimerService : AccessibilityService() {
         }
         targetView = null
         controlView = null
+        msText = null
+        modeBtn = null
+        lockBtn = null
+        shootBtn = null
+        presetButtons.clear()
+    }
+
+    private fun updatePresetButtons() {
+        for (preset in ShotPreset.entries) {
+            val btn = presetButtons[preset] ?: continue
+            val isSelected = preset == activePreset
+            btn.setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
+            btn.background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (isSelected) "#7C3AED" else "#374151"))
+                cornerRadius = dp(6).toFloat()
+                if (isSelected) {
+                    setStroke(dp(1), Color.parseColor("#C4B5FD"))
+                }
+            }
+        }
     }
 
     private fun toggleTargetLock() {
@@ -446,6 +555,8 @@ class ShotTimerService : AccessibilityService() {
             text = label
             isAllCaps = false
             textSize = 11f
+            isSingleLine = true
+            maxLines = 1
             setTextColor(Color.WHITE)
             minWidth = 0
             minimumWidth = 0
