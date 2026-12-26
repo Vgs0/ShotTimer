@@ -4,17 +4,16 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.content.SharedPreferences
-import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
@@ -23,7 +22,6 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Button
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 
@@ -45,21 +43,22 @@ class ShotTimerService : AccessibilityService() {
         }
     }
 
+    data class TargetCircle(val cx: Float, val cy: Float, val radius: Float)
+
     companion object {
         const val PREFS_NAME = "shot_timer_prefs"
         const val KEY_DURATION_MS = "duration_ms"
         const val KEY_ACTIVE_PRESET = "active_preset"
         const val KEY_IS_HOLD_MODE = "is_hold_mode"
-        const val KEY_AUTO_MODE = "auto_mode"
-        const val KEY_PROBE_MS = "probe_ms"
-        const val KEY_THRESHOLD_PCT = "threshold_pct"
-
         const val KEY_TARGET_X = "target_x"
         const val KEY_TARGET_Y = "target_y"
-        const val KEY_METER_X = "meter_x"
-        const val KEY_METER_Y = "meter_y"
+        const val KEY_TARGET_SIZE_DP = "target_size_dp"
         const val KEY_BAR_X = "bar_x"
         const val KEY_BAR_Y = "bar_y"
+
+        const val DEFAULT_TARGET_SIZE_DP = 96
+        const val MIN_TARGET_SIZE_DP = 56
+        const val MAX_TARGET_SIZE_DP = 160
 
         @Volatile
         var instance: ShotTimerService? = null
@@ -80,56 +79,45 @@ class ShotTimerService : AccessibilityService() {
     private lateinit var windowManager: WindowManager
 
     private var controlView: LinearLayout? = null
-    private var targetView: FrameLayout? = null
-    private var targetLabel: TextView? = null
-    private var meterView: FrameLayout? = null
-    private var meterLabel: TextView? = null
-
+    private var targetView: TargetRingView? = null
     private lateinit var controlParams: WindowManager.LayoutParams
     private lateinit var targetParams: WindowManager.LayoutParams
-    private lateinit var meterParams: WindowManager.LayoutParams
 
     private var msText: TextView? = null
-    private var statusBadge: TextView? = null
+    private var autoBadge: TextView? = null
     private var modeBtn: Button? = null
-    private var autoBtn: Button? = null
     private var lockBtn: Button? = null
+    private var sizeDownBtn: Button? = null
+    private var sizeUpBtn: Button? = null
     private var shootBtn: Button? = null
     private val presetButtons = mutableMapOf<ShotPreset, Button>()
 
     private val presetDurations = mutableMapOf<ShotPreset, Long>()
     private var activePreset = ShotPreset.MID
     private var durationMs = 480L
-    private var probeMs = 120L
-    private var thresholdPct = 40
+    private var targetSizeDp = DEFAULT_TARGET_SIZE_DP
     private var isHoldMode = true
-    private var isAutoMode = true
     private var isTargetLocked = false
+    private var autoDetectEnabled = false
+    private var isTiroVisible = false
     private var isFiring = false
-
-    private val safetyResetRunnable = Runnable {
-        if (isFiring) {
-            finishFire()
-            setBadge("RST", "#F59E0B")
-        }
-    }
+    private var pendingShotRunnable: Runnable? = null
 
     override fun onCreate() {
         super.onCreate()
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        loadSettingsFromPrefs()
+        loadPresetsFromPrefs()
+        targetSizeDp = prefs.getInt(KEY_TARGET_SIZE_DP, DEFAULT_TARGET_SIZE_DP)
+            .coerceIn(MIN_TARGET_SIZE_DP, MAX_TARGET_SIZE_DP)
+        isHoldMode = prefs.getBoolean(KEY_IS_HOLD_MODE, true)
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        autoDetectEnabled = ScreenCaptureService.isRunning
         instance = this
         showOverlay()
-    }
-
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        mainHandler.postDelayed({ refreshMeterRoi() }, 150L)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -141,7 +129,7 @@ class ShotTimerService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacksAndMessages(null)
+        cancelPendingShot()
         hideOverlay()
         instance = null
         super.onDestroy()
@@ -156,39 +144,31 @@ class ShotTimerService : AccessibilityService() {
     }
 
     fun syncFromPrefs() {
-        loadSettingsFromPrefs()
+        loadPresetsFromPrefs()
+        targetSizeDp = prefs.getInt(KEY_TARGET_SIZE_DP, DEFAULT_TARGET_SIZE_DP)
+            .coerceIn(MIN_TARGET_SIZE_DP, MAX_TARGET_SIZE_DP)
         msText?.text = "$durationMs ms"
         updatePresetButtons()
-        updateAutoButton()
-        updateOverlayVisualsAndTouchability()
+        applyTargetSizeLayout()
     }
 
-    fun onProjectionStateChanged() {
-        updateAutoButton()
-        updateOverlayVisualsAndTouchability()
-        if (ProjectionService.isRunning) {
-            refreshMeterRoi()
-            setBadge("CAP OK", "#22C55E")
-        } else {
-            setBadge("NO CAP", "#F59E0B")
-        }
-    }
+    fun adjustTargetSize(deltaDp: Int) {
+        val next = (targetSizeDp + deltaDp).coerceIn(MIN_TARGET_SIZE_DP, MAX_TARGET_SIZE_DP)
+        if (next == targetSizeDp) return
+        val oldPx = dp(targetSizeDp)
+        val newPx = dp(next)
+        targetSizeDp = next
+        prefs.edit().putInt(KEY_TARGET_SIZE_DP, targetSizeDp).apply()
 
-    fun refreshMeterRoi() {
-        val mv = meterView ?: run {
-            ProjectionService.setMeterRoi(null)
-            return
-        }
-        mv.post {
-            val view = meterView ?: return@post
-            val loc = IntArray(2)
-            view.getLocationOnScreen(loc)
-            if (view.width > 4 && view.height > 4) {
-                ProjectionService.setMeterRoi(
-                    Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
-                )
-            }
-        }
+        // Keep center stationary while resizing
+        targetParams.x -= (newPx - oldPx) / 2
+        targetParams.y -= (newPx - oldPx) / 2
+        prefs.edit()
+            .putInt(KEY_TARGET_X, targetParams.x)
+            .putInt(KEY_TARGET_Y, targetParams.y)
+            .apply()
+
+        applyTargetSizeLayout()
     }
 
     fun selectPreset(preset: ShotPreset) {
@@ -213,23 +193,13 @@ class ShotTimerService : AccessibilityService() {
     }
 
     fun resetPositions() {
-        val (w, h) = getScreenSize()
-        val targetSize = dp(68)
-        val meterW = (w * 0.22f).toInt().coerceAtLeast(dp(100))
-        val meterH = (h * 0.052f).toInt().coerceAtLeast(dp(18))
-
-        val tx = (w * 0.915f - targetSize / 2f).toInt().coerceAtLeast(0)
-        val ty = (h * 0.715f - targetSize / 2f).toInt().coerceAtLeast(0)
-        val mx = (w * 0.39f).toInt().coerceAtLeast(0)
-        val my = (h * 0.785f).toInt().coerceAtLeast(0)
-        val bx = (w * 0.26f).toInt().coerceAtLeast(dp(8))
-        val by = dp(8)
-
+        val sizePx = dp(targetSizeDp)
+        val (tx, ty) = computeDefaultTargetTopLeft(sizePx)
+        val bx = dp(24)
+        val by = dp(24)
         prefs.edit()
             .putInt(KEY_TARGET_X, tx)
             .putInt(KEY_TARGET_Y, ty)
-            .putInt(KEY_METER_X, mx)
-            .putInt(KEY_METER_Y, my)
             .putInt(KEY_BAR_X, bx)
             .putInt(KEY_BAR_Y, by)
             .apply()
@@ -239,116 +209,95 @@ class ShotTimerService : AccessibilityService() {
             targetParams.y = ty
             safeUpdateLayout(tv, targetParams)
         }
-        meterView?.let { mv ->
-            meterParams.x = mx
-            meterParams.y = my
-            meterParams.width = meterW
-            meterParams.height = meterH
-            safeUpdateLayout(mv, meterParams)
-        }
         controlView?.let { cv ->
             controlParams.x = bx
             controlParams.y = by
             safeUpdateLayout(cv, controlParams)
         }
-        refreshMeterRoi()
     }
 
-    private fun loadSettingsFromPrefs() {
+    fun onCaptureStateChanged(running: Boolean) {
+        autoDetectEnabled = running
+        if (!running) {
+            isTiroVisible = false
+        }
+        applyTargetTouchState()
+    }
+
+    fun onShootButtonDetected(visible: Boolean) {
+        if (!autoDetectEnabled || isFiring) return
+        if (visible == isTiroVisible) return
+        isTiroVisible = visible
+        applyTargetTouchState()
+    }
+
+    fun getTargetCircleForDetection(): TargetCircle? {
+        val tv = targetView ?: return null
+        if (tv.width <= 0 || tv.height <= 0) return null
+        val loc = IntArray(2)
+        tv.getLocationOnScreen(loc)
+        val radius = minOf(tv.width, tv.height) / 2f
+        return TargetCircle(
+            cx = loc[0] + tv.width / 2f,
+            cy = loc[1] + tv.height / 2f,
+            radius = radius
+        )
+    }
+
+    private fun computeDefaultTargetTopLeft(sizePx: Int): Pair<Int, Int> {
+        val (w, h) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = windowManager.maximumWindowMetrics.bounds
+            b.width() to b.height()
+        } else {
+            val m = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(m)
+            m.widthPixels to m.heightPixels
+        }
+        val tx = (w * 0.915f - sizePx / 2f).toInt().coerceIn(0, (w - sizePx).coerceAtLeast(0))
+        val ty = (h * 0.715f - sizePx / 2f).toInt().coerceIn(0, (h - sizePx).coerceAtLeast(0))
+        return tx to ty
+    }
+
+    private fun loadPresetsFromPrefs() {
         activePreset = ShotPreset.fromKey(prefs.getString(KEY_ACTIVE_PRESET, null))
         for (preset in ShotPreset.entries) {
             presetDurations[preset] = readPresetDuration(prefs, preset)
         }
         durationMs = presetDurations[activePreset] ?: activePreset.defaultMs
-        probeMs = prefs.getLong(KEY_PROBE_MS, 120L).coerceIn(60L, 220L)
-        thresholdPct = prefs.getInt(KEY_THRESHOLD_PCT, 40).coerceIn(15, 85)
-        isHoldMode = prefs.getBoolean(KEY_IS_HOLD_MODE, true)
-        isAutoMode = prefs.getBoolean(KEY_AUTO_MODE, true)
+    }
+
+    private fun applyTargetSizeLayout() {
+        val tv = targetView ?: return
+        val px = dp(targetSizeDp)
+        targetParams.width = px
+        targetParams.height = px
+        safeUpdateLayout(tv, targetParams)
+        tv.invalidate()
     }
 
     private fun showOverlay() {
         if (controlView != null) return
 
-        val (w, h) = getScreenSize()
-        val targetSize = dp(68)
-        val meterW = (w * 0.22f).toInt().coerceAtLeast(dp(100))
-        val meterH = (h * 0.052f).toInt().coerceAtLeast(dp(18))
-
-        val defaultTx = (w * 0.915f - targetSize / 2f).toInt().coerceAtLeast(0)
-        val defaultTy = (h * 0.715f - targetSize / 2f).toInt().coerceAtLeast(0)
-        val defaultMx = (w * 0.39f).toInt().coerceAtLeast(0)
-        val defaultMy = (h * 0.785f).toInt().coerceAtLeast(0)
-        val defaultBx = (w * 0.26f).toInt().coerceAtLeast(dp(8))
-        val defaultBy = dp(8)
-
-        val tx = prefs.getInt(KEY_TARGET_X, defaultTx)
-        val ty = prefs.getInt(KEY_TARGET_Y, defaultTy)
-        val mx = prefs.getInt(KEY_METER_X, defaultMx)
-        val my = prefs.getInt(KEY_METER_Y, defaultMy)
-        val bx = prefs.getInt(KEY_BAR_X, defaultBx)
-        val by = prefs.getInt(KEY_BAR_Y, defaultBy)
-
+        autoDetectEnabled = ScreenCaptureService.isRunning
+        isTiroVisible = false
         isTargetLocked = false
 
-        // 1. Meter detector rectangle (aligned over the gray-backed green bar)
-        meterParams = makeOverlayParams(meterW, meterH, mx, my, touchable = true)
-        val mLabel = TextView(this).apply {
-            text = "METER"
-            textSize = 10f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-        }
-        meterLabel = mLabel
+        val targetPx = dp(targetSizeDp)
+        val (defaultTx, defaultTy) = computeDefaultTargetTopLeft(targetPx)
+        val tx = prefs.getInt(KEY_TARGET_X, defaultTx)
+        val ty = prefs.getInt(KEY_TARGET_Y, defaultTy)
+        val bx = prefs.getInt(KEY_BAR_X, dp(24))
+        val by = prefs.getInt(KEY_BAR_Y, dp(24))
 
-        val meter = FrameLayout(this).apply {
-            addView(
-                mLabel,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.CENTER
-                )
-            )
-        }
-        meter.setOnTouchListener(
-            makeDragListener(
-                meter,
-                meterParams,
-                onSave = { x, y ->
-                    prefs.edit().putInt(KEY_METER_X, x).putInt(KEY_METER_Y, y).apply()
-                    refreshMeterRoi()
-                },
-                canDrag = { !isTargetLocked }
-            )
-        )
-        meterView = meter
+        // 1. Target overlay over the game's TIRO button
+        targetParams = makeOverlayParams(targetPx, targetPx, tx, ty, touchable = true)
 
-        // 2. Smart TIRO button overlay (drags when unlocked, intercepts taps when locked + AUTO + capture active)
-        targetParams = makeOverlayParams(targetSize, targetSize, tx, ty, touchable = true)
-        val tLabel = TextView(this).apply {
-            text = "TIRO"
-            textSize = 11f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-        }
-        targetLabel = tLabel
-
-        val target = FrameLayout(this).apply {
-            addView(
-                tLabel,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.CENTER
-                )
-            )
-        }
-        target.setOnTouchListener(makeTargetTouchListener(target))
+        val target = TargetRingView(this)
+        target.setOnTouchListener(createTargetTouchListener(target))
         targetView = target
 
-        // 3. Compact floating control bar
+        // 2. Compact floating control bar
         controlParams = makeOverlayParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -367,7 +316,7 @@ class ShotTimerService : AccessibilityService() {
             }
         }
 
-        // Top row: drag, AUTO toggle, HOLD/TAP, ms readout, status badge, LOCK/MOVE, close
+        // Top row: drag handle, auto status badge, mode toggle, ms readout, lock, close
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -377,7 +326,7 @@ class ShotTimerService : AccessibilityService() {
             text = "⋮⋮"
             textSize = 16f
             setTextColor(Color.parseColor("#9CA3AF"))
-            setPadding(dp(6), dp(2), dp(8), dp(2))
+            setPadding(dp(4), dp(2), dp(6), dp(2))
         }
         dragHandle.setOnTouchListener(
             makeDragListener(
@@ -390,13 +339,13 @@ class ShotTimerService : AccessibilityService() {
         )
         topRow.addView(dragHandle)
 
-        autoBtn = makeSmallButton("AUTO", "#7C3AED") {
-            isAutoMode = !isAutoMode
-            prefs.edit().putBoolean(KEY_AUTO_MODE, isAutoMode).apply()
-            updateAutoButton()
-            updateOverlayVisualsAndTouchability()
+        autoBadge = TextView(this).apply {
+            textSize = 10f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(dp(6), dp(3), dp(6), dp(3))
         }
-        topRow.addView(autoBtn, smallLp(4))
+        topRow.addView(autoBadge, smallLp(4))
 
         modeBtn = makeSmallButton(if (isHoldMode) "HOLD" else "TAP", "#2563EB") {
             isHoldMode = !isHoldMode
@@ -414,20 +363,18 @@ class ShotTimerService : AccessibilityService() {
         }
         topRow.addView(msText)
 
-        statusBadge = TextView(this).apply {
-            text = if (ProjectionService.isRunning) "CAP OK" else "NO CAP"
-            textSize = 10f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor(if (ProjectionService.isRunning) "#22C55E" else "#F59E0B"))
-            setPadding(dp(4), 0, dp(6), 0)
+        sizeDownBtn = makeSmallButton("Sz-", "#374151") {
+            adjustTargetSize(-6)
         }
-        topRow.addView(statusBadge)
+        topRow.addView(sizeDownBtn, smallLp(3))
+
+        sizeUpBtn = makeSmallButton("Sz+", "#374151") {
+            adjustTargetSize(6)
+        }
+        topRow.addView(sizeUpBtn, smallLp(4))
 
         lockBtn = makeSmallButton("LOCK", "#D97706") {
-            isTargetLocked = !isTargetLocked
-            lockBtn?.text = if (isTargetLocked) "MOVE" else "LOCK"
-            updateOverlayVisualsAndTouchability()
-            refreshMeterRoi()
+            toggleTargetLock()
         }
         topRow.addView(lockBtn, smallLp(4))
 
@@ -441,41 +388,55 @@ class ShotTimerService : AccessibilityService() {
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(5) }
+            ).apply { bottomMargin = dp(6) }
         )
 
-        // Second row: presets + fine-tune + manual SHOOT
-        val bottomRow = LinearLayout(this).apply {
+        // Preset row: 3PT, Mid, Free Throw
+        val presetRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
         presetButtons.clear()
-        for (preset in ShotPreset.entries) {
+        val presets = ShotPreset.entries
+        for ((index, preset) in presets.withIndex()) {
+            val endMargin = if (index < presets.lastIndex) 4 else 0
             val btn = makeSmallButton(preset.overlayLabel, "#374151") {
                 selectPreset(preset)
             }.apply {
-                setPadding(dp(7), dp(5), dp(7), dp(5))
+                setPadding(dp(10), dp(6), dp(10), dp(6))
             }
             presetButtons[preset] = btn
-            bottomRow.addView(btn, smallLp(3))
+            presetRow.addView(btn, smallLp(endMargin))
         }
         updatePresetButtons()
+
+        bar.addView(
+            presetRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        )
+
+        // Bottom row: -10, -1, +1, +10, SHOOT
+        val bottomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
 
         val steps = listOf("-10" to -10L, "-1" to -1L, "+1" to 1L, "+10" to 10L)
         for ((label, delta) in steps) {
             bottomRow.addView(
-                makeSmallButton(label, "#374151") { applyDuration(durationMs + delta) }.apply {
-                    setPadding(dp(6), dp(5), dp(6), dp(5))
-                },
-                smallLp(3)
+                makeSmallButton(label, "#374151") { applyDuration(durationMs + delta) },
+                smallLp(4)
             )
         }
 
         shootBtn = makeSmallButton("SHOOT", "#16A34A") {
-            fireShot(useAutoDetect = false, baseline = null)
+            fireShot()
         }.apply {
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setPadding(dp(14), dp(6), dp(14), dp(6))
             setTypeface(null, Typeface.BOLD)
         }
         bottomRow.addView(shootBtn, smallLp(0))
@@ -483,147 +444,45 @@ class ShotTimerService : AccessibilityService() {
         bar.addView(bottomRow)
         controlView = bar
 
-        windowManager.addView(meter, meterParams)
         windowManager.addView(target, targetParams)
         windowManager.addView(bar, controlParams)
-
-        updateAutoButton()
-        updateOverlayVisualsAndTouchability()
-        refreshMeterRoi()
+        updateAutoBadge()
     }
 
     private fun hideOverlay() {
-        mainHandler.removeCallbacks(safetyResetRunnable)
-        ProjectionService.setMeterRoi(null)
-
-        listOf(meterView, targetView, controlView).forEach { view ->
-            view?.let {
-                try {
-                    windowManager.removeView(it)
-                } catch (_: Exception) {
-                }
+        cancelPendingShot()
+        targetView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Exception) {
             }
         }
-        meterView = null
-        meterLabel = null
+        controlView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
         targetView = null
-        targetLabel = null
         controlView = null
         msText = null
-        statusBadge = null
+        autoBadge = null
         modeBtn = null
-        autoBtn = null
         lockBtn = null
+        sizeDownBtn = null
+        sizeUpBtn = null
         shootBtn = null
         presetButtons.clear()
-        isFiring = false
     }
 
-    private fun updateAutoButton() {
-        val btn = autoBtn ?: return
-        val ready = isAutoMode && ProjectionService.isRunning
-        btn.text = if (isAutoMode) "AUTO" else "MAN"
-        btn.background = GradientDrawable().apply {
-            setColor(
-                Color.parseColor(
-                    when {
-                        ready -> "#7C3AED"
-                        isAutoMode -> "#6B7280"
-                        else -> "#374151"
-                    }
-                )
-            )
-            cornerRadius = dp(6).toFloat()
-        }
-    }
-
-    private fun updatePresetButtons() {
-        for (preset in ShotPreset.entries) {
-            val btn = presetButtons[preset] ?: continue
-            val isSelected = preset == activePreset
-            btn.setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
-            btn.background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (isSelected) "#2563EB" else "#374151"))
-                cornerRadius = dp(6).toFloat()
-                if (isSelected) {
-                    setStroke(dp(1), Color.parseColor("#93C5FD"))
-                }
-            }
-        }
-    }
-
-    private fun shouldInterceptTiro(): Boolean =
-        isTargetLocked && isAutoMode && ProjectionService.isRunning && !isFiring
-
-    private fun updateOverlayVisualsAndTouchability() {
-        // Meter box: cyan & draggable when unlocked; completely invisible & pass-through when locked
-        meterView?.let { mv ->
-            val touchable = !isTargetLocked
-            meterParams.flags = if (touchable) {
-                meterParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-            } else {
-                meterParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-            }
-            if (isTargetLocked) {
-                mv.alpha = 0f
-                meterLabel?.visibility = View.INVISIBLE
-            } else {
-                mv.alpha = 1f
-                meterLabel?.visibility = View.VISIBLE
-                mv.background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#4406B6D4"))
-                    cornerRadius = dp(4).toFloat()
-                    setStroke(dp(2), Color.parseColor("#06B6D4"))
-                }
-            }
-            safeUpdateLayout(mv, meterParams)
-        }
-
-        // Target circle: green & draggable when unlocked; invisible tap catcher when locked + AUTO + CAP
-        targetView?.let { tv ->
-            val touchable = !isTargetLocked || shouldInterceptTiro()
-            targetParams.flags = if (touchable) {
-                targetParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-            } else {
-                targetParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-            }
-
-            if (!isTargetLocked) {
-                tv.alpha = 1f
-                targetLabel?.visibility = View.VISIBLE
-                tv.background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#4422C55E"))
-                    setStroke(dp(2), Color.parseColor("#22C55E"))
-                }
-            } else if (isAutoMode && ProjectionService.isRunning) {
-                // Keep alpha = 1f with near-zero ARGB fill so Android always delivers touches
-                tv.alpha = 1f
-                targetLabel?.visibility = View.INVISIBLE
-                tv.background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.argb(1, 0, 0, 0))
-                    setStroke(dp(1), Color.argb(38, 255, 255, 255))
-                }
-            } else {
-                tv.alpha = 0f
-                targetLabel?.visibility = View.INVISIBLE
-            }
-            safeUpdateLayout(tv, targetParams)
-        }
-    }
-
-    private fun makeTargetTouchListener(view: View): View.OnTouchListener {
+    private fun createTargetTouchListener(target: TargetRingView): View.OnTouchListener {
         var startX = 0
         var startY = 0
         var touchX = 0f
         var touchY = 0f
-        var pendingTap = false
-        var baseline: ProjectionService.MeterSample? = null
-
         return View.OnTouchListener { _, event ->
             if (!isTargetLocked) {
-                // Drag mode
+                // Alignment mode: drag circle over TIRO button
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
                         startX = targetParams.x
@@ -635,7 +494,7 @@ class ShotTimerService : AccessibilityService() {
                     MotionEvent.ACTION_MOVE -> {
                         targetParams.x = startX + (event.rawX - touchX).toInt()
                         targetParams.y = startY + (event.rawY - touchY).toInt()
-                        safeUpdateLayout(view, targetParams)
+                        safeUpdateLayout(target, targetParams)
                         true
                     }
                     MotionEvent.ACTION_UP -> {
@@ -647,78 +506,106 @@ class ShotTimerService : AccessibilityService() {
                     }
                     else -> false
                 }
-            } else if (shouldInterceptTiro()) {
-                // Transparent smart intercept mode
+            } else {
+                // Locked + armed over TIRO: quick tap triggers the timed shot
                 when (event.action) {
-                    MotionEvent.ACTION_DOWN -> {
-                        baseline = ProjectionService.latestMeterSample()
-                        pendingTap = true
-                        true
-                    }
-                    MotionEvent.ACTION_MOVE -> pendingTap
+                    MotionEvent.ACTION_DOWN -> true
                     MotionEvent.ACTION_UP -> {
-                        if (!pendingTap) return@OnTouchListener false
-                        pendingTap = false
-                        val snap = baseline
-                        baseline = null
-                        fireShot(useAutoDetect = true, baseline = snap)
+                        if (autoDetectEnabled && isTiroVisible && !isFiring) {
+                            fireShot()
+                        }
                         true
-                    }
-                    MotionEvent.ACTION_CANCEL -> {
-                        pendingTap = false
-                        baseline = null
-                        false
                     }
                     else -> false
                 }
-            } else {
-                false
             }
         }
     }
 
-    private fun setTargetTouchableImmediate(touchable: Boolean) {
-        val tv = targetView ?: return
-        targetParams.flags = if (touchable) {
-            targetParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-        } else {
-            targetParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        }
-        safeUpdateLayout(tv, targetParams)
+    private fun toggleTargetLock() {
+        isTargetLocked = !isTargetLocked
+        lockBtn?.text = if (isTargetLocked) "MOVE" else "LOCK"
+        val sizeVisibility = if (isTargetLocked) View.GONE else View.VISIBLE
+        sizeDownBtn?.visibility = sizeVisibility
+        sizeUpBtn?.visibility = sizeVisibility
+        applyTargetTouchState()
     }
 
-    private fun fireShot(useAutoDetect: Boolean, baseline: ProjectionService.MeterSample?) {
+    private fun applyTargetTouchState() {
         val tv = targetView ?: return
+        val shouldBeTouchable = when {
+            isFiring -> false
+            !isTargetLocked -> true
+            autoDetectEnabled && isTiroVisible -> true
+            else -> false
+        }
+
+        val currentlyTouchable =
+            (targetParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
+        if (currentlyTouchable != shouldBeTouchable) {
+            targetParams.flags = if (shouldBeTouchable) {
+                targetParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            } else {
+                targetParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            }
+            safeUpdateLayout(tv, targetParams)
+        }
+        tv.invalidate()
+        updateAutoBadge()
+    }
+
+    private fun updateAutoBadge() {
+        val badge = autoBadge ?: return
+        val (label, color) = when {
+            isFiring -> "HOLD" to "#D97706"
+            !autoDetectEnabled -> "OFF" to "#4B5563"
+            !isTargetLocked -> "ALIGN" to "#0284C7"
+            isTiroVisible -> "TIRO" to "#16A34A"
+            else -> "PASS" to "#374151"
+        }
+        badge.text = label
+        badge.background = GradientDrawable().apply {
+            setColor(Color.parseColor(color))
+            cornerRadius = dp(5).toFloat()
+        }
+    }
+
+    private fun updatePresetButtons() {
+        for (preset in ShotPreset.entries) {
+            val btn = presetButtons[preset] ?: continue
+            val isSelected = preset == activePreset
+            btn.setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
+            btn.background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (isSelected) "#7C3AED" else "#374151"))
+                cornerRadius = dp(6).toFloat()
+                if (isSelected) {
+                    setStroke(dp(1), Color.parseColor("#C4B5FD"))
+                }
+            }
+        }
+    }
+
+    private fun fireShot() {
+        val circle = getTargetCircleForDetection() ?: return
         if (isFiring) return
 
-        val loc = IntArray(2)
-        tv.getLocationOnScreen(loc)
-        val cx = (loc[0] + tv.width / 2f).coerceAtLeast(1f)
-        val cy = (loc[1] + tv.height / 2f).coerceAtLeast(1f)
+        val cx = circle.cx.coerceAtLeast(1f)
+        val cy = circle.cy.coerceAtLeast(1f)
 
+        // Force overlay pass-through BEFORE dispatchGesture so the synthetic touch hits the game
         isFiring = true
         setShootButtonColor("#D97706")
-        mainHandler.removeCallbacks(safetyResetRunnable)
-        mainHandler.postDelayed(safetyResetRunnable, durationMs + 700L)
+        applyTargetTouchState()
 
-        // Bypass our own transparent button so dispatchGesture hits the real game button underneath
-        setTargetTouchableImmediate(false)
-
-        mainHandler.postDelayed({
-            if (!isFiring) return@postDelayed
-            val t0 = SystemClock.elapsedRealtime()
-
-            if (!useAutoDetect) {
-                dispatchDirectShot(cx, cy)
-            } else if (isHoldMode) {
-                dispatchAutoHoldShot(cx, cy, t0, baseline)
-            } else {
-                dispatchAutoTapShot(cx, cy, t0, baseline)
-            }
-        }, 20L)
+        val runnable = Runnable {
+            pendingShotRunnable = null
+            dispatchShotGesture(cx, cy)
+        }
+        pendingShotRunnable = runnable
+        mainHandler.postDelayed(runnable, 20L)
     }
 
-    private fun dispatchDirectShot(cx: Float, cy: Float) {
+    private fun dispatchShotGesture(cx: Float, cy: Float) {
         val gesture = if (isHoldMode) {
             val path = Path().apply { moveTo(cx, cy) }
             GestureDescription.Builder()
@@ -726,159 +613,50 @@ class ShotTimerService : AccessibilityService() {
                 .build()
         } else {
             val tapMs = 20L
-            val secondStart = durationMs.coerceAtLeast(tapMs + 20L)
-            val p1 = Path().apply { moveTo(cx, cy) }
-            val p2 = Path().apply { moveTo(cx, cy) }
+            val secondTapStart = durationMs.coerceAtLeast(tapMs + 20L)
+            val path1 = Path().apply { moveTo(cx, cy) }
+            val path2 = Path().apply { moveTo(cx, cy) }
             GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(p1, 0L, tapMs))
-                .addStroke(GestureDescription.StrokeDescription(p2, secondStart, tapMs))
+                .addStroke(GestureDescription.StrokeDescription(path1, 0L, tapMs))
+                .addStroke(GestureDescription.StrokeDescription(path2, secondTapStart, tapMs))
                 .build()
         }
 
-        val accepted = dispatchGesture(gesture, finishCallback, mainHandler)
-        if (!accepted) finishFire()
-    }
-
-    private fun dispatchAutoHoldShot(
-        cx: Float,
-        cy: Float,
-        t0: Long,
-        baseline: ProjectionService.MeterSample?
-    ) {
-        val effectiveProbe = probeMs.coerceAtMost((durationMs - 40L).coerceAtLeast(40L))
-        val p1 = Path().apply { moveTo(cx, cy) }
-        val stroke1 = GestureDescription.StrokeDescription(p1, 0L, effectiveProbe, true)
-
         val accepted = dispatchGesture(
-            GestureDescription.Builder().addStroke(stroke1).build(),
+            gesture,
             object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
-                    val isShooting = evaluateShot(baseline)
-                    val elapsed = SystemClock.elapsedRealtime() - t0
-                    val contMs = if (isShooting) (durationMs - elapsed).coerceAtLeast(10L) else 1L
-
-                    val p2 = Path().apply { moveTo(cx, cy) }
-                    val stroke2 = stroke1.continueStroke(p2, 0L, contMs, false)
-                    val ok = dispatchGesture(
-                        GestureDescription.Builder().addStroke(stroke2).build(),
-                        finishCallback,
-                        mainHandler
-                    )
-                    if (!ok) finishFire()
+                    finishShotState()
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
-                    finishFire()
+                    finishShotState()
                 }
             },
-            mainHandler
-        )
-
-        if (!accepted) finishFire()
-    }
-
-    private fun dispatchAutoTapShot(
-        cx: Float,
-        cy: Float,
-        t0: Long,
-        baseline: ProjectionService.MeterSample?
-    ) {
-        val tapMs = 20L
-        val effectiveProbe = probeMs.coerceAtMost((durationMs - 40L).coerceAtLeast(40L))
-        val p1 = Path().apply { moveTo(cx, cy) }
-        val accepted = dispatchGesture(
-            GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(p1, 0L, tapMs))
-                .build(),
-            null,
-            mainHandler
+            null
         )
 
         if (!accepted) {
-            finishFire()
-            return
-        }
-
-        mainHandler.postDelayed({
-            if (!isFiring) return@postDelayed
-            val isShooting = evaluateShot(baseline)
-            if (!isShooting) {
-                finishFire()
-                return@postDelayed
-            }
-
-            val elapsed = SystemClock.elapsedRealtime() - t0
-            val waitMore = (durationMs - elapsed).coerceAtLeast(0L)
-            mainHandler.postDelayed({
-                if (!isFiring) return@postDelayed
-                val p2 = Path().apply { moveTo(cx, cy) }
-                val ok = dispatchGesture(
-                    GestureDescription.Builder()
-                        .addStroke(GestureDescription.StrokeDescription(p2, 0L, tapMs))
-                        .build(),
-                    finishCallback,
-                    mainHandler
-                )
-                if (!ok) finishFire()
-            }, waitMore)
-        }, effectiveProbe)
-    }
-
-    private fun evaluateShot(baseline: ProjectionService.MeterSample?): Boolean {
-        val after = ProjectionService.latestMeterSample()
-        if (baseline == null || after == null) {
-            setBadge("NO CAP", "#F59E0B")
-            return false
-        }
-        val score = ProjectionService.measureMeterChange(baseline, after)
-        val pct = (score * 100f).toInt()
-        val isShot = pct >= thresholdPct
-        if (isShot) {
-            setBadge("SHOT $pct%", "#22C55E")
-        } else {
-            setBadge("ACT $pct%", "#9CA3AF")
-        }
-        return isShot
-    }
-
-    private val finishCallback = object : GestureResultCallback() {
-        override fun onCompleted(gestureDescription: GestureDescription?) {
-            finishFire()
-        }
-
-        override fun onCancelled(gestureDescription: GestureDescription?) {
-            finishFire()
+            finishShotState()
         }
     }
 
-    private fun finishFire() {
-        mainHandler.removeCallbacks(safetyResetRunnable)
+    private fun finishShotState() {
         isFiring = false
         setShootButtonColor("#16A34A")
-        updateOverlayVisualsAndTouchability()
+        applyTargetTouchState()
     }
 
-    private fun setBadge(text: String, hexColor: String) {
-        statusBadge?.text = text
-        statusBadge?.setTextColor(Color.parseColor(hexColor))
+    private fun cancelPendingShot() {
+        pendingShotRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingShotRunnable = null
+        isFiring = false
     }
 
     private fun setShootButtonColor(hexColor: String) {
         shootBtn?.background = GradientDrawable().apply {
             setColor(Color.parseColor(hexColor))
             cornerRadius = dp(6).toFloat()
-        }
-    }
-
-    private fun getScreenSize(): Pair<Int, Int> {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = windowManager.maximumWindowMetrics.bounds
-            Pair(bounds.width(), bounds.height())
-        } else {
-            val dm = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            windowManager.defaultDisplay.getRealMetrics(dm)
-            Pair(dm.widthPixels, dm.heightPixels)
         }
     }
 
@@ -915,15 +693,13 @@ class ShotTimerService : AccessibilityService() {
     private fun makeDragListener(
         view: View,
         params: WindowManager.LayoutParams,
-        onSave: (Int, Int) -> Unit,
-        canDrag: () -> Boolean = { true }
+        onSave: (Int, Int) -> Unit
     ): View.OnTouchListener {
         var startX = 0
         var startY = 0
         var touchX = 0f
         var touchY = 0f
         return View.OnTouchListener { _, event ->
-            if (!canDrag()) return@OnTouchListener false
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     startX = params.x
@@ -958,7 +734,7 @@ class ShotTimerService : AccessibilityService() {
         Button(this).apply {
             text = label
             isAllCaps = false
-            textSize = 10.5f
+            textSize = 11f
             isSingleLine = true
             maxLines = 1
             setTextColor(Color.WHITE)
@@ -966,7 +742,7 @@ class ShotTimerService : AccessibilityService() {
             minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
-            setPadding(dp(7), dp(5), dp(7), dp(5))
+            setPadding(dp(7), dp(6), dp(7), dp(6))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(hexColor))
                 cornerRadius = dp(6).toFloat()
@@ -988,4 +764,55 @@ class ShotTimerService : AccessibilityService() {
             value.toFloat(),
             resources.displayMetrics
         ).toInt()
+
+    private inner class TargetRingView(context: Context) : View(context) {
+        private val outerRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(3).toFloat()
+            color = Color.parseColor("#22C55E")
+        }
+        private val innerSamplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(2).toFloat()
+            color = Color.parseColor("#F97316")
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#2222C55E")
+        }
+        private val faintLockedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(1).toFloat()
+            color = Color.parseColor("#44EF4444")
+        }
+        private val crossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(2).toFloat()
+            color = Color.WHITE
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            // Must draw nothing when locked + Auto-Detect ON so screen capture reads real pixels
+            if (isTargetLocked && autoDetectEnabled) return
+
+            val cx = width / 2f
+            val cy = height / 2f
+            val r = minOf(width, height) / 2f - dp(2)
+            if (r <= 0f) return
+
+            if (isTargetLocked) {
+                canvas.drawCircle(cx, cy, r, faintLockedPaint)
+                return
+            }
+
+            // Alignment guides: green ring = white outer ring sample, orange ring = basketball sample
+            canvas.drawCircle(cx, cy, r, fillPaint)
+            canvas.drawCircle(cx, cy, r * 0.78f, outerRingPaint)
+            canvas.drawCircle(cx, cy, r * 0.30f, innerSamplePaint)
+
+            val cross = dp(7).toFloat()
+            canvas.drawLine(cx - cross, cy, cx + cross, cy, crossPaint)
+            canvas.drawLine(cx, cy - cross, cx, cy + cross, crossPaint)
+        }
+    }
 }
