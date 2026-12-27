@@ -1,0 +1,1 @@
+-keep enum com.shottimer.app.ShotTimerService$ShotPreset { *; }
