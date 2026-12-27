@@ -1,20 +1,14 @@
 package com.shottimer.app
 
-import android.Manifest
 import android.app.Activity
-import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
-import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.projection.MediaProjectionManager
-import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
-import android.util.TypedValue
 import android.view.Gravity
 import android.widget.Button
 import android.widget.EditText
@@ -22,32 +16,46 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.util.EnumMap
 
 class MainActivity : Activity() {
 
     companion object {
-        private const val REQ_MEDIA_PROJECTION = 1001
-        private const val REQ_NOTIFICATIONS = 1002
+        private const val COLOR_BG = 0xFF0F1115.toInt()
+        private const val COLOR_INPUT_BG = 0xFF1F242D.toInt()
+        private const val COLOR_BLUE = 0xFF2563EB.toInt()
+        private const val COLOR_GREEN = 0xFF16A34A.toInt()
+        private const val COLOR_GREEN_TEXT = 0xFF22C55E.toInt()
+        private const val COLOR_RED_TEXT = 0xFFEF4444.toInt()
+        private const val COLOR_SLATE = 0xFF374151.toInt()
+        private const val COLOR_DARK_BTN = 0xFF1F242D.toInt()
+        private const val COLOR_PURPLE = 0xFF7C3AED.toInt()
+        private const val COLOR_PURPLE_STROKE = 0xFFC4B5FD.toInt()
+        private const val COLOR_MUTED = 0xFF9CA3AF.toInt()
+        private const val COLOR_LABEL = 0xFFD1D5DB.toInt()
     }
 
     private lateinit var prefs: SharedPreferences
     private lateinit var statusText: TextView
-    private lateinit var captureStatusText: TextView
-    private lateinit var captureBtn: Button
-    private lateinit var sizeText: TextView
 
-    private val presetInputs = mutableMapOf<ShotTimerService.ShotPreset, EditText>()
-    private val presetActiveButtons = mutableMapOf<ShotTimerService.ShotPreset, Button>()
+    private val presetInputs = EnumMap<ShotTimerService.ShotPreset, EditText>(ShotTimerService.ShotPreset::class.java)
+    private val presetActiveButtons = EnumMap<ShotTimerService.ShotPreset, Button>(ShotTimerService.ShotPreset::class.java)
+    private val presetBtnDrawables = EnumMap<ShotTimerService.ShotPreset, GradientDrawable>(ShotTimerService.ShotPreset::class.java)
     private var activePreset = ShotTimerService.ShotPreset.MID
+
+    private var density = 1f
+    private var stroke1Px = 1
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        density = resources.displayMetrics.density
+        stroke1Px = dp(1)
         prefs = getSharedPreferences(ShotTimerService.PREFS_NAME, MODE_PRIVATE)
 
         val scroll = ScrollView(this).apply {
             isFillViewport = true
-            setBackgroundColor(Color.parseColor("#0F1115"))
+            setBackgroundColor(COLOR_BG)
         }
 
         val root = LinearLayout(this).apply {
@@ -66,82 +74,24 @@ class MainActivity : Activity() {
         statusText = TextView(this).apply {
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
-            setPadding(0, dp(8), 0, dp(2))
+            setPadding(0, dp(8), 0, dp(20))
         }
         root.addView(statusText)
 
-        captureStatusText = TextView(this).apply {
-            textSize = 14f
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, 0, 0, dp(20))
-        }
-        root.addView(captureStatusText)
-
-        val accessBtn = makeButton("1. Open Accessibility Settings", "#2563EB") {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        }
-        root.addView(accessBtn, lpBottom(10))
+        root.addView(
+            makeButton("1. Open Accessibility Settings", COLOR_BLUE) {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            },
+            lpBottom(10)
+        )
 
         val hint = TextView(this).apply {
             text = "Android 13–15 tip: if ShotTimer is greyed out, go to Settings → Apps → ShotTimer → ⋮ → Allow restricted settings."
             textSize = 12f
-            setTextColor(Color.parseColor("#9CA3AF"))
-            setPadding(0, 0, 0, dp(16))
-        }
-        root.addView(hint)
-
-        captureBtn = makeButton("2. Start Auto-Detect (Screen Capture)", "#0284C7") {
-            if (ScreenCaptureService.isRunning) {
-                ScreenCaptureService.stop(this)
-                refreshStatuses()
-            } else {
-                requestCapturePermission()
-            }
-        }
-        root.addView(captureBtn, lpBottom(10))
-
-        val captureHint = TextView(this).apply {
-            text = "When prompted, choose \"Entire screen\" (or the game app). Once locked, the overlay turns invisible and only catches taps when the TIRO button appears."
-            textSize = 12f
-            setTextColor(Color.parseColor("#9CA3AF"))
+            setTextColor(COLOR_MUTED)
             setPadding(0, 0, 0, dp(22))
         }
-        root.addView(captureHint)
-
-        val sizeLabel = TextView(this).apply {
-            text = "Target Ring Size (match the TIRO white ring)"
-            textSize = 14f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            setPadding(0, 0, 0, dp(8))
-        }
-        root.addView(sizeLabel)
-
-        val sizeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val sizeMinus = makeButton("-6 dp", "#374151") {
-            adjustRingSize(-6)
-        }
-        sizeRow.addView(sizeMinus, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-
-        sizeText = TextView(this).apply {
-            textSize = 16f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(dp(12), 0, dp(12), 0)
-        }
-        sizeRow.addView(sizeText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-
-        val sizePlus = makeButton("+6 dp", "#374151") {
-            adjustRingSize(6)
-        }
-        sizeRow.addView(sizePlus, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-
-        root.addView(sizeRow, lpBottom(24))
+        root.addView(hint)
 
         val sectionLabel = TextView(this).apply {
             text = "Shot Presets (ms, 20–5000)"
@@ -155,17 +105,18 @@ class MainActivity : Activity() {
         val sectionHint = TextView(this).apply {
             text = "Adjusting -10 / -1 / +1 / +10 in the floating bar automatically updates the active preset."
             textSize = 12f
-            setTextColor(Color.parseColor("#9CA3AF"))
+            setTextColor(COLOR_MUTED)
             setPadding(0, 0, 0, dp(14))
         }
         root.addView(sectionHint)
 
+        val corner10 = dp(10).toFloat()
         for (preset in ShotTimerService.ShotPreset.entries) {
             val label = TextView(this).apply {
                 text = preset.displayName
                 textSize = 13f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#D1D5DB"))
+                setTextColor(COLOR_LABEL)
                 setPadding(0, 0, 0, dp(6))
             }
             root.addView(label)
@@ -182,8 +133,8 @@ class MainActivity : Activity() {
                 textSize = 16f
                 setPadding(dp(14), dp(10), dp(14), dp(10))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#1F242D"))
-                    cornerRadius = dp(10).toFloat()
+                    setColor(COLOR_INPUT_BG)
+                    cornerRadius = corner10
                 }
             }
             presetInputs[preset] = input
@@ -194,51 +145,65 @@ class MainActivity : Activity() {
                 }
             )
 
-            val useBtn = makeButton("Use", "#374151") {
-                saveAllPresets(selectPreset = preset)
-            }.apply {
+            val btnDrawable = GradientDrawable().apply {
+                setColor(COLOR_SLATE)
+                cornerRadius = corner10
+            }
+            presetBtnDrawables[preset] = btnDrawable
+
+            val useBtn = Button(this).apply {
+                text = "Use"
+                isAllCaps = false
+                textSize = 14f
+                setTextColor(Color.WHITE)
                 setPadding(dp(8), dp(12), dp(8), dp(12))
+                background = btnDrawable
+                setOnClickListener { saveAllPresets(selectPreset = preset) }
             }
             presetActiveButtons[preset] = useBtn
-            row.addView(
-                useBtn,
-                LinearLayout.LayoutParams(dp(88), LinearLayout.LayoutParams.WRAP_CONTENT)
-            )
+            row.addView(useBtn, LinearLayout.LayoutParams(dp(88), LinearLayout.LayoutParams.WRAP_CONTENT))
 
             root.addView(row, lpBottom(14))
         }
 
-        val saveBtn = makeButton("Save Presets", "#16A34A") {
-            saveAllPresets(selectPreset = null)
-        }
-        root.addView(saveBtn, lpBottom(24))
+        root.addView(
+            makeButton("Save Presets", COLOR_GREEN) {
+                saveAllPresets(selectPreset = null)
+            },
+            lpBottom(24)
+        )
 
-        val toggleBtn = makeButton("3. Show / Hide Floating Overlay", "#374151") {
-            val svc = ShotTimerService.instance
-            if (svc == null) {
-                Toast.makeText(this, "Enable ShotTimer in Accessibility Settings first", Toast.LENGTH_SHORT).show()
-            } else {
-                svc.toggleOverlay()
-            }
-        }
-        root.addView(toggleBtn, lpBottom(12))
+        root.addView(
+            makeButton("2. Show / Hide Floating Overlay", COLOR_SLATE) {
+                val svc = ShotTimerService.instance
+                if (svc == null) {
+                    Toast.makeText(this, "Enable ShotTimer in Accessibility Settings first", Toast.LENGTH_SHORT).show()
+                } else {
+                    svc.toggleOverlay()
+                }
+            },
+            lpBottom(12)
+        )
 
-        val resetBtn = makeButton("Reset Target & Bar Position", "#1F242D") {
-            val svc = ShotTimerService.instance
-            if (svc == null) {
-                prefs.edit()
-                    .remove(ShotTimerService.KEY_TARGET_X)
-                    .remove(ShotTimerService.KEY_TARGET_Y)
-                    .remove(ShotTimerService.KEY_BAR_X)
-                    .remove(ShotTimerService.KEY_BAR_Y)
-                    .apply()
-                Toast.makeText(this, "Saved positions cleared", Toast.LENGTH_SHORT).show()
-            } else {
-                svc.resetPositions()
-                Toast.makeText(this, "Positions reset", Toast.LENGTH_SHORT).show()
+        root.addView(
+            makeButton("Reset Target, Shoot Button & Bar", COLOR_DARK_BTN) {
+                val svc = ShotTimerService.instance
+                if (svc == null) {
+                    prefs.edit()
+                        .remove(ShotTimerService.KEY_TARGET_X)
+                        .remove(ShotTimerService.KEY_TARGET_Y)
+                        .remove(ShotTimerService.KEY_FLOAT_SHOOT_X)
+                        .remove(ShotTimerService.KEY_FLOAT_SHOOT_Y)
+                        .remove(ShotTimerService.KEY_BAR_X)
+                        .remove(ShotTimerService.KEY_BAR_Y)
+                        .apply()
+                    Toast.makeText(this, "Saved positions cleared", Toast.LENGTH_SHORT).show()
+                } else {
+                    svc.resetPositions()
+                    Toast.makeText(this, "Positions reset", Toast.LENGTH_SHORT).show()
+                }
             }
-        }
-        root.addView(resetBtn)
+        )
 
         scroll.addView(root)
         setContentView(scroll)
@@ -246,80 +211,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        refreshStatuses()
-        loadPresetsIntoUi()
-        refreshSizeText()
-    }
-
-    private fun refreshStatuses() {
         val active = ShotTimerService.instance != null
         statusText.text = if (active) "Accessibility Service: ACTIVE" else "Accessibility Service: OFF"
-        statusText.setTextColor(Color.parseColor(if (active) "#22C55E" else "#EF4444"))
-
-        val capRunning = ScreenCaptureService.isRunning
-        captureStatusText.text = if (capRunning) "Auto-Detect: WATCHING" else "Auto-Detect: OFF"
-        captureStatusText.setTextColor(Color.parseColor(if (capRunning) "#22C55E" else "#9CA3AF"))
-
-        captureBtn.text = if (capRunning) {
-            "2. Stop Auto-Detect"
-        } else {
-            "2. Start Auto-Detect (Screen Capture)"
-        }
-        captureBtn.background = GradientDrawable().apply {
-            setColor(Color.parseColor(if (capRunning) "#DC2626" else "#0284C7"))
-            cornerRadius = dp(10).toFloat()
-        }
-    }
-
-    private fun requestCapturePermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
-        }
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
-    }
-
-    @Suppress("DEPRECATION")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_MEDIA_PROJECTION) {
-            if (resultCode == RESULT_OK && data != null) {
-                ScreenCaptureService.start(this, resultCode, data)
-                Toast.makeText(this, "Auto-Detect started", Toast.LENGTH_SHORT).show()
-                window.decorView.postDelayed({ refreshStatuses() }, 300L)
-            } else {
-                Toast.makeText(this, "Screen capture cancelled", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    private fun adjustRingSize(deltaDp: Int) {
-        val svc = ShotTimerService.instance
-        if (svc != null) {
-            svc.adjustTargetSize(deltaDp)
-        } else {
-            val current = prefs.getInt(
-                ShotTimerService.KEY_TARGET_SIZE_DP,
-                ShotTimerService.DEFAULT_TARGET_SIZE_DP
-            )
-            val next = (current + deltaDp).coerceIn(
-                ShotTimerService.MIN_TARGET_SIZE_DP,
-                ShotTimerService.MAX_TARGET_SIZE_DP
-            )
-            prefs.edit().putInt(ShotTimerService.KEY_TARGET_SIZE_DP, next).apply()
-        }
-        refreshSizeText()
-    }
-
-    private fun refreshSizeText() {
-        val dpVal = prefs.getInt(
-            ShotTimerService.KEY_TARGET_SIZE_DP,
-            ShotTimerService.DEFAULT_TARGET_SIZE_DP
-        )
-        sizeText.text = "$dpVal dp"
+        statusText.setTextColor(if (active) COLOR_GREEN_TEXT else COLOR_RED_TEXT)
+        loadPresetsIntoUi()
     }
 
     private fun loadPresetsIntoUi() {
@@ -327,30 +222,26 @@ class MainActivity : Activity() {
             prefs.getString(ShotTimerService.KEY_ACTIVE_PRESET, null)
         )
         for (preset in ShotTimerService.ShotPreset.entries) {
-            val ms = ShotTimerService.readPresetDuration(prefs, preset)
-            presetInputs[preset]?.setText(ms.toString())
+            presetInputs[preset]?.setText(ShotTimerService.readPresetDuration(prefs, preset).toString())
         }
         updatePresetActiveButtons()
     }
 
     private fun saveAllPresets(selectPreset: ShotTimerService.ShotPreset?) {
-        val parsedValues = mutableMapOf<ShotTimerService.ShotPreset, Long>()
+        val parsedValues = EnumMap<ShotTimerService.ShotPreset, Long>(ShotTimerService.ShotPreset::class.java)
         for (preset in ShotTimerService.ShotPreset.entries) {
             val raw = presetInputs[preset]?.text?.toString()?.trim()
             val value = raw?.toLongOrNull()?.coerceIn(20L, 5000L)
             if (value == null) {
-                Toast.makeText(
-                    this,
-                    "Enter a valid number (ms) for ${preset.displayName}",
-                    Toast.LENGTH_SHORT
-                ).show()
+                Toast.makeText(this, "Enter a valid number (ms) for ${preset.displayName}", Toast.LENGTH_SHORT).show()
                 return
             }
             parsedValues[preset] = value
         }
 
         val editor = prefs.edit()
-        for ((preset, value) in parsedValues) {
+        for (preset in ShotTimerService.ShotPreset.entries) {
+            val value = parsedValues[preset] ?: preset.defaultMs
             editor.putLong(preset.key, value)
             presetInputs[preset]?.setText(value.toString())
         }
@@ -378,20 +269,20 @@ class MainActivity : Activity() {
     private fun updatePresetActiveButtons() {
         for (preset in ShotTimerService.ShotPreset.entries) {
             val btn = presetActiveButtons[preset] ?: continue
+            val bg = presetBtnDrawables[preset] ?: continue
             val isSelected = preset == activePreset
             btn.text = if (isSelected) "ACTIVE" else "Use"
             btn.setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
-            btn.background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (isSelected) "#7C3AED" else "#374151"))
-                cornerRadius = dp(10).toFloat()
-                if (isSelected) {
-                    setStroke(dp(1), Color.parseColor("#C4B5FD"))
-                }
+            bg.setColor(if (isSelected) COLOR_PURPLE else COLOR_SLATE)
+            if (isSelected) {
+                bg.setStroke(stroke1Px, COLOR_PURPLE_STROKE)
+            } else {
+                bg.setStroke(0, Color.TRANSPARENT)
             }
         }
     }
 
-    private fun makeButton(label: String, hexColor: String, onClick: () -> Unit): Button =
+    private fun makeButton(label: String, color: Int, onClick: () -> Unit): Button =
         Button(this).apply {
             text = label
             isAllCaps = false
@@ -399,7 +290,7 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             setPadding(dp(16), dp(14), dp(16), dp(14))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor(hexColor))
+                setColor(color)
                 cornerRadius = dp(10).toFloat()
             }
             setOnClickListener { onClick() }
@@ -413,10 +304,5 @@ class MainActivity : Activity() {
             bottomMargin = dp(dpBottom)
         }
 
-    private fun dp(value: Int): Int =
-        TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            value.toFloat(),
-            resources.displayMetrics
-        ).toInt()
+    private fun dp(value: Int): Int = (value * density + 0.5f).toInt()
 }
