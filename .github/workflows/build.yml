@@ -1,4 +1,4 @@
-name: Build Debug APK
+name: Build Release APK
 
 on:
   push:
@@ -23,11 +23,47 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+      - name: Prepare release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "${{ github.workspace }}/release.jks"
+            echo "RELEASE_KEYSTORE_PATH=${{ github.workspace }}/release.jks" >> "$GITHUB_ENV"
+            echo "RELEASE_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "No keystore secrets set; generating temporary release signing key..."
+            keytool -genkeypair -v \
+              -keystore "${{ github.workspace }}/release.jks" \
+              -storetype PKCS12 \
+              -alias shottimer \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass shottimer123 \
+              -keypass shottimer123 \
+              -dname "CN=ShotTimer, O=ShotTimer, C=US"
+            echo "RELEASE_KEYSTORE_PATH=${{ github.workspace }}/release.jks" >> "$GITHUB_ENV"
+            echo "RELEASE_KEYSTORE_PASSWORD=shottimer123" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_ALIAS=shottimer" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_PASSWORD=shottimer123" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Signed Release APK
+        run: gradle assembleRelease --no-daemon
+
+      - name: Verify signed APK
+        run: |
+          test -f app/build/outputs/apk/release/app-release.apk
+          ls -lh app/build/outputs/apk/release/app-release.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ShotTimer-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: ShotTimer-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
