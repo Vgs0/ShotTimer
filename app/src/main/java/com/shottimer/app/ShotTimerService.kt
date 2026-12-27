@@ -13,10 +13,11 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.DisplayMetrics
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -26,6 +27,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.util.EnumMap
 import kotlin.math.abs
 
 class ShotTimerService : AccessibilityService() {
@@ -36,17 +38,15 @@ class ShotTimerService : AccessibilityService() {
         val displayName: String,
         val defaultMs: Long
     ) {
-        THREE_PT("preset_3pt_ms", "3PT", "3PT", 480L),
-        MID("preset_mid_ms", "Mid", "Mid", 480L),
-        FREE_THROW("preset_ft_ms", "Free Throw", "Free Throw", 480L);
+        THREE_PT("preset_3pt_ms", "3PT", "3PT", 477L),
+        MID("preset_mid_ms", "Mid", "Mid", 477L),
+        FREE_THROW("preset_ft_ms", "Free Throw", "Free Throw", 477L);
 
         companion object {
             fun fromKey(key: String?): ShotPreset =
                 entries.firstOrNull { it.key == key } ?: MID
         }
     }
-
-    data class TargetCircle(val cx: Float, val cy: Float, val radius: Float)
 
     companion object {
         const val PREFS_NAME = "shot_timer_prefs"
@@ -55,20 +55,44 @@ class ShotTimerService : AccessibilityService() {
         const val KEY_IS_HOLD_MODE = "is_hold_mode"
         const val KEY_TARGET_X = "target_x"
         const val KEY_TARGET_Y = "target_y"
-        const val KEY_TARGET_SIZE_DP = "target_size_dp"
         const val KEY_BAR_X = "bar_x"
         const val KEY_BAR_Y = "bar_y"
         const val KEY_BAR_COLLAPSED = "bar_collapsed"
         const val KEY_FLOAT_SHOOT_X = "float_shoot_x"
         const val KEY_FLOAT_SHOOT_Y = "float_shoot_y"
 
-        const val DEFAULT_TARGET_SIZE_DP = 96
-        const val MIN_TARGET_SIZE_DP = 56
-        const val MAX_TARGET_SIZE_DP = 160
-
+        private const val TARGET_SIZE_DP = 48
         private const val FLOAT_SHOOT_WIDTH_DP = 76
         private const val FLOAT_SHOOT_HEIGHT_DP = 36
-        private const val PRE_DISPATCH_DELAY_MS = 55L
+        private const val TAP_STROKE_MS = 16L
+        private const val FALLBACK_DISPATCH_DELAY_MS = 35L
+        private const val OK_FLASH_MS = 650L
+        private const val ERR_FLASH_MS = 1200L
+
+        private const val COLOR_BAR_BG = 0xCC111827.toInt()
+        private const val COLOR_BAR_STROKE = 0x44FFFFFF
+        private const val COLOR_PILL_STROKE = 0x88FFFFFF.toInt()
+        private const val COLOR_BLUE = 0xFF2563EB.toInt()
+        private const val COLOR_SKY = 0xFF0284C7.toInt()
+        private const val COLOR_GREEN = 0xFF16A34A.toInt()
+        private const val COLOR_AMBER = 0xFFD97706.toInt()
+        private const val COLOR_TEAL = 0xFF0D9488.toInt()
+        private const val COLOR_CRIMSON = 0xFFE11D48.toInt()
+        private const val COLOR_RED = 0xFFDC2626.toInt()
+        private const val COLOR_SLATE = 0xFF374151.toInt()
+        private const val COLOR_GRAY = 0xFF4B5563.toInt()
+        private const val COLOR_PURPLE = 0xFF7C3AED.toInt()
+        private const val COLOR_PURPLE_STROKE = 0xFFC4B5FD.toInt()
+
+        private const val COLOR_FLOAT_FIRING = 0xE6D97706.toInt()
+        private const val COLOR_FLOAT_FIRING_STROKE = 0xCCFFFFFF.toInt()
+        private const val COLOR_FLOAT_UNLOCKED = 0xCC0284C7.toInt()
+        private const val COLOR_FLOAT_UNLOCKED_STROKE = 0xFF7DD3FC.toInt()
+        private const val COLOR_FLOAT_PRESSED = 0xFF22C55E.toInt()
+        private const val COLOR_FLOAT_LOCKED = 0xBB16A34A.toInt()
+
+        private const val COLOR_TARGET_FILL = 0x3322C55E
+        private const val COLOR_TARGET_RING = 0xFF22C55E.toInt()
 
         @Volatile
         var instance: ShotTimerService? = null
@@ -85,14 +109,29 @@ class ShotTimerService : AccessibilityService() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var gestureThread: HandlerThread? = null
+    private var gestureHandler: Handler? = null
+
     private lateinit var prefs: SharedPreferences
     private lateinit var windowManager: WindowManager
+
+    private var density = 1f
+    private var stroke1Px = 1
+    private var stroke2Px = 2
+    private var dashLenPx = 4f
+    private var dashGapPx = 3f
+    private var overlapPadPx = 4
+    private var pillCornerCollapsedPx = 10f
+    private var pillCornerExpandedPx = 5f
+    private var targetSizePx = 48
+    private var floatShootWidthPx = 76
+    private var floatShootHeightPx = 36
 
     private var controlView: LinearLayout? = null
     private var topRow: LinearLayout? = null
     private var presetRow: LinearLayout? = null
     private var bottomRow: LinearLayout? = null
-    private var targetView: TargetRingView? = null
+    private var targetView: TargetCrosshairView? = null
     private var floatShootView: TextView? = null
     private lateinit var controlParams: WindowManager.LayoutParams
     private lateinit var targetParams: WindowManager.LayoutParams
@@ -102,37 +141,101 @@ class ShotTimerService : AccessibilityService() {
     private var autoBadge: TextView? = null
     private var modeBtn: Button? = null
     private var lockBtn: Button? = null
-    private var sizeDownBtn: Button? = null
-    private var sizeUpBtn: Button? = null
     private var collapseBtn: Button? = null
     private var closeBtn: Button? = null
     private var shootBtn: Button? = null
-    private val presetButtons = mutableMapOf<ShotPreset, Button>()
+    private val presetButtons = EnumMap<ShotPreset, Button>(ShotPreset::class.java)
+    private val presetBgDrawables = EnumMap<ShotPreset, GradientDrawable>(ShotPreset::class.java)
 
-    private val presetDurations = mutableMapOf<ShotPreset, Long>()
+    private lateinit var barBgDrawable: GradientDrawable
+    private lateinit var pillBgDrawable: GradientDrawable
+    private lateinit var shootBtnBgDrawable: GradientDrawable
+    private lateinit var floatShootBgDrawable: GradientDrawable
+
+    private val presetDurations = EnumMap<ShotPreset, Long>(ShotPreset::class.java)
     private var activePreset = ShotPreset.MID
-    private var durationMs = 480L
-    private var targetSizeDp = DEFAULT_TARGET_SIZE_DP
+    private var durationMs = 477L
     private var isHoldMode = true
     private var isCollapsed = false
     private var isTargetLocked = false
-    private var autoDetectEnabled = false
-    private var isTiroVisible = false
     private var isFiring = false
     private var isFloatShootPressed = false
-    private var shotDispatchStartMs = 0L
+
+    private var restoreFloatTouchAfterShot = false
+    private var restoreBarTouchAfterShot = false
+
+    private val locArray = IntArray(2)
+    private val gesturePath = Path()
+    private var lockedCenterX = 0f
+    private var lockedCenterY = 0f
+    private var cachedGesture: GestureDescription? = null
+    private var cachedGestureValid = false
+
+    @Volatile
+    private var shotDispatchStartNs = 0L
 
     private var pendingShotRunnable: Runnable? = null
     private var badgeFlashText: String? = null
-    private var badgeFlashColor: String? = null
+    private var badgeFlashColor = 0
     private var clearFlashRunnable: Runnable? = null
+
+    private val clearFlashAction = Runnable {
+        badgeFlashText = null
+        clearFlashRunnable = null
+        updateBadge()
+    }
+
+    private val gestureCallback = object : GestureResultCallback() {
+        override fun onCompleted(gestureDescription: GestureDescription?) {
+            val elapsedMs = (SystemClock.elapsedRealtimeNanos() - shotDispatchStartNs + 500_000L) / 1_000_000L
+            mainHandler.post {
+                flashBadge("OK $elapsedMs", COLOR_TEAL, OK_FLASH_MS)
+                finishShotState()
+            }
+        }
+
+        override fun onCancelled(gestureDescription: GestureDescription?) {
+            val elapsedMs = (SystemClock.elapsedRealtimeNanos() - shotDispatchStartNs + 500_000L) / 1_000_000L
+            mainHandler.post {
+                flashBadge("C $elapsedMs", COLOR_CRIMSON, ERR_FLASH_MS)
+                finishShotState()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
+        density = resources.displayMetrics.density
+        stroke1Px = dp(1)
+        stroke2Px = dp(2)
+        dashLenPx = dp(4).toFloat()
+        dashGapPx = dp(3).toFloat()
+        overlapPadPx = dp(4)
+        pillCornerCollapsedPx = dp(10).toFloat()
+        pillCornerExpandedPx = dp(5).toFloat()
+        targetSizePx = dp(TARGET_SIZE_DP)
+        floatShootWidthPx = dp(FLOAT_SHOOT_WIDTH_DP)
+        floatShootHeightPx = dp(FLOAT_SHOOT_HEIGHT_DP)
+
+        barBgDrawable = GradientDrawable().apply {
+            setColor(COLOR_BAR_BG)
+            cornerRadius = dp(12).toFloat()
+            setStroke(stroke1Px, COLOR_BAR_STROKE)
+        }
+        pillBgDrawable = GradientDrawable().apply {
+            setColor(COLOR_SKY)
+            cornerRadius = pillCornerExpandedPx
+        }
+        shootBtnBgDrawable = GradientDrawable().apply {
+            setColor(COLOR_GREEN)
+            cornerRadius = dp(6).toFloat()
+        }
+        floatShootBgDrawable = GradientDrawable().apply {
+            cornerRadius = dp(8).toFloat()
+        }
+
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         loadPresetsFromPrefs()
-        targetSizeDp = prefs.getInt(KEY_TARGET_SIZE_DP, DEFAULT_TARGET_SIZE_DP)
-            .coerceIn(MIN_TARGET_SIZE_DP, MAX_TARGET_SIZE_DP)
         isHoldMode = prefs.getBoolean(KEY_IS_HOLD_MODE, true)
         isCollapsed = prefs.getBoolean(KEY_BAR_COLLAPSED, false)
     }
@@ -140,7 +243,12 @@ class ShotTimerService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        autoDetectEnabled = ScreenCaptureService.isRunning
+        if (gestureThread == null) {
+            val thread = HandlerThread("ShotTimerGesture", Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            thread.start()
+            gestureThread = thread
+            gestureHandler = Handler(thread.looper)
+        }
         instance = this
         showOverlay()
     }
@@ -156,6 +264,9 @@ class ShotTimerService : AccessibilityService() {
     override fun onDestroy() {
         cancelPendingShot()
         hideOverlay()
+        gestureThread?.quitSafely()
+        gestureThread = null
+        gestureHandler = null
         instance = null
         super.onDestroy()
     }
@@ -170,30 +281,12 @@ class ShotTimerService : AccessibilityService() {
 
     fun syncFromPrefs() {
         loadPresetsFromPrefs()
-        targetSizeDp = prefs.getInt(KEY_TARGET_SIZE_DP, DEFAULT_TARGET_SIZE_DP)
-            .coerceIn(MIN_TARGET_SIZE_DP, MAX_TARGET_SIZE_DP)
         msText?.text = "$durationMs ms"
+        cachedGestureValid = false
         updatePresetButtons()
-        applyTargetSizeLayout()
-    }
-
-    fun adjustTargetSize(deltaDp: Int) {
-        val next = (targetSizeDp + deltaDp).coerceIn(MIN_TARGET_SIZE_DP, MAX_TARGET_SIZE_DP)
-        if (next == targetSizeDp) return
-        val oldPx = dp(targetSizeDp)
-        val newPx = dp(next)
-        targetSizeDp = next
-        prefs.edit().putInt(KEY_TARGET_SIZE_DP, targetSizeDp).apply()
-
-        // Keep center stationary while resizing
-        targetParams.x -= (newPx - oldPx) / 2
-        targetParams.y -= (newPx - oldPx) / 2
-        prefs.edit()
-            .putInt(KEY_TARGET_X, targetParams.x)
-            .putInt(KEY_TARGET_Y, targetParams.y)
-            .apply()
-
-        applyTargetSizeLayout()
+        if (isTargetLocked) {
+            rebuildCachedGesture(lockedCenterX, lockedCenterY)
+        }
     }
 
     fun selectPreset(preset: ShotPreset) {
@@ -204,7 +297,11 @@ class ShotTimerService : AccessibilityService() {
             .putLong(KEY_DURATION_MS, durationMs)
             .apply()
         msText?.text = "$durationMs ms"
+        cachedGestureValid = false
         updatePresetButtons()
+        if (isTargetLocked) {
+            rebuildCachedGesture(lockedCenterX, lockedCenterY)
+        }
     }
 
     fun applyDuration(ms: Long) {
@@ -215,14 +312,20 @@ class ShotTimerService : AccessibilityService() {
             .putLong(KEY_DURATION_MS, durationMs)
             .apply()
         msText?.text = "$durationMs ms"
+        cachedGestureValid = false
+        if (isTargetLocked) {
+            rebuildCachedGesture(lockedCenterX, lockedCenterY)
+        }
     }
 
     fun resetPositions() {
-        val sizePx = dp(targetSizeDp)
-        val (tx, ty) = computeDefaultTargetTopLeft(sizePx)
-        val fw = dp(FLOAT_SHOOT_WIDTH_DP)
-        val fh = dp(FLOAT_SHOOT_HEIGHT_DP)
-        val (fx, fy) = computeDefaultFloatShootTopLeft(fw, fh)
+        cancelPendingShot()
+        isTargetLocked = false
+        isFloatShootPressed = false
+        cachedGestureValid = false
+
+        val (tx, ty) = computeDefaultTargetTopLeft()
+        val (fx, fy) = computeDefaultFloatShootTopLeft()
         val bx = dp(24)
         val by = dp(24)
         prefs.edit()
@@ -235,51 +338,27 @@ class ShotTimerService : AccessibilityService() {
             .apply()
 
         targetView?.let { tv ->
-            if (!isFiring) {
-                tv.visibility = View.VISIBLE
-            }
+            tv.visibility = View.VISIBLE
             targetParams.x = tx
             targetParams.y = ty
+            targetParams.flags = targetParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
             safeUpdateLayout(tv, targetParams)
         }
         floatShootView?.let { fs ->
             floatShootParams.x = fx
             floatShootParams.y = fy
+            floatShootParams.flags = floatShootParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
             safeUpdateLayout(fs, floatShootParams)
         }
         controlView?.let { cv ->
             controlParams.x = bx
             controlParams.y = by
+            controlParams.flags = controlParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
             safeUpdateLayout(cv, controlParams)
         }
-    }
-
-    fun onCaptureStateChanged(running: Boolean) {
-        autoDetectEnabled = running
-        if (!running) {
-            isTiroVisible = false
-        }
-        applyTargetTouchState()
-    }
-
-    fun onShootButtonDetected(visible: Boolean) {
-        if (!autoDetectEnabled || isFiring) return
-        if (visible == isTiroVisible) return
-        isTiroVisible = visible
-        applyTargetTouchState()
-    }
-
-    fun getTargetCircleForDetection(): TargetCircle? {
-        val tv = targetView ?: return null
-        if (tv.visibility != View.VISIBLE || tv.width <= 0 || tv.height <= 0) return null
-        val loc = IntArray(2)
-        tv.getLocationOnScreen(loc)
-        val radius = minOf(tv.width, tv.height) / 2f
-        return TargetCircle(
-            cx = loc[0] + tv.width / 2f,
-            cy = loc[1] + tv.height / 2f,
-            radius = radius
-        )
+        lockBtn?.text = "LOCK"
+        updateFloatShootAppearance()
+        updateBadge()
     }
 
     private fun getScreenSize(): Pair<Int, Int> {
@@ -294,17 +373,17 @@ class ShotTimerService : AccessibilityService() {
         }
     }
 
-    private fun computeDefaultTargetTopLeft(sizePx: Int): Pair<Int, Int> {
+    private fun computeDefaultTargetTopLeft(): Pair<Int, Int> {
         val (w, h) = getScreenSize()
-        val tx = (w * 0.92f - sizePx / 2f).toInt().coerceIn(0, (w - sizePx).coerceAtLeast(0))
-        val ty = (h * 0.72f - sizePx / 2f).toInt().coerceIn(0, (h - sizePx).coerceAtLeast(0))
+        val tx = (w * 0.92f - targetSizePx / 2f).toInt().coerceIn(0, (w - targetSizePx).coerceAtLeast(0))
+        val ty = (h * 0.72f - targetSizePx / 2f).toInt().coerceIn(0, (h - targetSizePx).coerceAtLeast(0))
         return tx to ty
     }
 
-    private fun computeDefaultFloatShootTopLeft(widthPx: Int, heightPx: Int): Pair<Int, Int> {
+    private fun computeDefaultFloatShootTopLeft(): Pair<Int, Int> {
         val (w, h) = getScreenSize()
-        val fx = (w * 0.835f - widthPx / 2f).toInt().coerceIn(0, (w - widthPx).coerceAtLeast(0))
-        val fy = (h * 0.64f - heightPx / 2f).toInt().coerceIn(0, (h - heightPx).coerceAtLeast(0))
+        val fx = (w * 0.835f - floatShootWidthPx / 2f).toInt().coerceIn(0, (w - floatShootWidthPx).coerceAtLeast(0))
+        val fy = (h * 0.64f - floatShootHeightPx / 2f).toInt().coerceIn(0, (h - floatShootHeightPx).coerceAtLeast(0))
         return fx to fy
     }
 
@@ -316,47 +395,50 @@ class ShotTimerService : AccessibilityService() {
         durationMs = presetDurations[activePreset] ?: activePreset.defaultMs
     }
 
-    private fun applyTargetSizeLayout() {
-        val tv = targetView ?: return
-        val px = dp(targetSizeDp)
-        targetParams.width = px
-        targetParams.height = px
-        safeUpdateLayout(tv, targetParams)
-        tv.invalidate()
+    private fun rebuildCachedGesture(cx: Float, cy: Float): GestureDescription {
+        gesturePath.rewind()
+        gesturePath.moveTo(cx, cy)
+
+        val builder = GestureDescription.Builder()
+        if (isHoldMode) {
+            builder.addStroke(GestureDescription.StrokeDescription(gesturePath, 0L, durationMs))
+        } else {
+            val secondTapStart = durationMs.coerceAtLeast(TAP_STROKE_MS + 4L)
+            builder.addStroke(GestureDescription.StrokeDescription(gesturePath, 0L, TAP_STROKE_MS))
+            builder.addStroke(GestureDescription.StrokeDescription(gesturePath, secondTapStart, TAP_STROKE_MS))
+        }
+        val built = builder.build()
+        cachedGesture = built
+        cachedGestureValid = true
+        return built
     }
 
     private fun showOverlay() {
         if (controlView != null) return
 
-        autoDetectEnabled = ScreenCaptureService.isRunning
-        isTiroVisible = false
         isTargetLocked = false
         isFloatShootPressed = false
+        cachedGestureValid = false
 
-        val targetPx = dp(targetSizeDp)
-        val (defaultTx, defaultTy) = computeDefaultTargetTopLeft(targetPx)
+        val (defaultTx, defaultTy) = computeDefaultTargetTopLeft()
         val tx = prefs.getInt(KEY_TARGET_X, defaultTx)
         val ty = prefs.getInt(KEY_TARGET_Y, defaultTy)
 
-        val floatW = dp(FLOAT_SHOOT_WIDTH_DP)
-        val floatH = dp(FLOAT_SHOOT_HEIGHT_DP)
-        val (defaultFx, defaultFy) = computeDefaultFloatShootTopLeft(floatW, floatH)
+        val (defaultFx, defaultFy) = computeDefaultFloatShootTopLeft()
         val fx = prefs.getInt(KEY_FLOAT_SHOOT_X, defaultFx)
         val fy = prefs.getInt(KEY_FLOAT_SHOOT_Y, defaultFy)
 
         val bx = prefs.getInt(KEY_BAR_X, dp(24))
         val by = prefs.getInt(KEY_BAR_Y, dp(24))
 
-        // 1. Target overlay over the game's TIRO button
-        targetParams = makeOverlayParams(targetPx, targetPx, tx, ty, touchable = true)
-
-        val target = TargetRingView(this)
-        target.setOnTouchListener(createTargetTouchListener(target))
+        // 1. Compact crosshair target (drag onto TIRO center, hides completely when locked)
+        targetParams = makeOverlayParams(targetSizePx, targetSizePx, tx, ty)
+        val target = TargetCrosshairView(this)
+        target.setOnTouchListener(createTargetDragListener(target))
         targetView = target
 
         // 2. Rectangular floating SHOOT button (moveable when unlocked, locked with LOCK)
-        floatShootParams = makeOverlayParams(floatW, floatH, fx, fy, touchable = true)
-
+        floatShootParams = makeOverlayParams(floatShootWidthPx, floatShootHeightPx, fx, fy)
         val floatShoot = TextView(this).apply {
             textSize = 11f
             isSingleLine = true
@@ -368,29 +450,23 @@ class ShotTimerService : AccessibilityService() {
         floatShoot.setOnTouchListener(createFloatShootTouchListener(floatShoot))
         floatShootView = floatShoot
 
-        // 3. Collapsible floating control bar (collapses to pill-only chip with no grip)
+        // 3. Collapsible floating bar (collapses to pill-only chip without grip)
         controlParams = makeOverlayParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             bx,
-            by,
-            touchable = true
+            by
         )
 
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         bar.setOnTouchListener(
-            makeDragListener(
-                bar,
-                controlParams,
-                onSave = { x, y ->
-                    prefs.edit().putInt(KEY_BAR_X, x).putInt(KEY_BAR_Y, y).apply()
-                }
-            )
+            makeDragListener(bar, controlParams) { x, y ->
+                prefs.edit().putInt(KEY_BAR_X, x).putInt(KEY_BAR_Y, y).apply()
+            }
         )
 
-        // Top row: live pill (tap to fold/unfold, drag to move), mode, ms, size, lock, collapse, close
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -402,14 +478,19 @@ class ShotTimerService : AccessibilityService() {
             gravity = Gravity.CENTER
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
+            background = pillBgDrawable
         }
         autoBadge?.setOnTouchListener(createPillTouchListener(bar))
         top.addView(autoBadge, smallLp(4))
 
-        modeBtn = makeSmallButton(if (isHoldMode) "HOLD" else "TAP", "#2563EB") {
+        modeBtn = makeSmallButton(if (isHoldMode) "HOLD" else "TAP", COLOR_BLUE) {
             isHoldMode = !isHoldMode
             prefs.edit().putBoolean(KEY_IS_HOLD_MODE, isHoldMode).apply()
             modeBtn?.text = if (isHoldMode) "HOLD" else "TAP"
+            cachedGestureValid = false
+            if (isTargetLocked) {
+                rebuildCachedGesture(lockedCenterX, lockedCenterY)
+            }
         }
         top.addView(modeBtn, smallLp(4))
 
@@ -422,29 +503,19 @@ class ShotTimerService : AccessibilityService() {
         }
         top.addView(msText)
 
-        sizeDownBtn = makeSmallButton("Sz-", "#374151") {
-            adjustTargetSize(-6)
-        }
-        top.addView(sizeDownBtn, smallLp(3))
-
-        sizeUpBtn = makeSmallButton("Sz+", "#374151") {
-            adjustTargetSize(6)
-        }
-        top.addView(sizeUpBtn, smallLp(4))
-
-        lockBtn = makeSmallButton("LOCK", "#D97706") {
+        lockBtn = makeSmallButton("LOCK", COLOR_AMBER) {
             toggleTargetLock()
         }
         top.addView(lockBtn, smallLp(4))
 
-        collapseBtn = makeSmallButton("−", "#4B5563") {
+        collapseBtn = makeSmallButton("−", COLOR_GRAY) {
             if (!isCollapsed) {
                 toggleCollapsed()
             }
         }
         top.addView(collapseBtn, smallLp(3))
 
-        closeBtn = makeSmallButton("×", "#4B5563") {
+        closeBtn = makeSmallButton("×", COLOR_GRAY) {
             hideOverlay()
         }
         top.addView(closeBtn, smallLp(0))
@@ -458,20 +529,27 @@ class ShotTimerService : AccessibilityService() {
             ).apply { bottomMargin = dp(6) }
         )
 
-        // Preset row: 3PT, Mid, Free Throw
         val presetsContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
         presetButtons.clear()
+        presetBgDrawables.clear()
+        val corner6 = dp(6).toFloat()
         val presets = ShotPreset.entries
         for ((index, preset) in presets.withIndex()) {
             val endMargin = if (index < presets.lastIndex) 4 else 0
-            val btn = makeSmallButton(preset.overlayLabel, "#374151") {
+            val bg = GradientDrawable().apply {
+                setColor(COLOR_SLATE)
+                cornerRadius = corner6
+            }
+            presetBgDrawables[preset] = bg
+            val btn = makeSmallButton(preset.overlayLabel, COLOR_SLATE) {
                 selectPreset(preset)
             }.apply {
                 setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = bg
             }
             presetButtons[preset] = btn
             presetsContainer.addView(btn, smallLp(endMargin))
@@ -487,25 +565,22 @@ class ShotTimerService : AccessibilityService() {
             ).apply { bottomMargin = dp(6) }
         )
 
-        // Bottom row: -10, -1, +1, +10, SHOOT
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val steps = listOf("-10" to -10L, "-1" to -1L, "+1" to 1L, "+10" to 10L)
-        for ((label, delta) in steps) {
-            bottom.addView(
-                makeSmallButton(label, "#374151") { applyDuration(durationMs + delta) },
-                smallLp(4)
-            )
-        }
+        bottom.addView(makeSmallButton("-10", COLOR_SLATE) { applyDuration(durationMs - 10L) }, smallLp(4))
+        bottom.addView(makeSmallButton("-1", COLOR_SLATE) { applyDuration(durationMs - 1L) }, smallLp(4))
+        bottom.addView(makeSmallButton("+1", COLOR_SLATE) { applyDuration(durationMs + 1L) }, smallLp(4))
+        bottom.addView(makeSmallButton("+10", COLOR_SLATE) { applyDuration(durationMs + 10L) }, smallLp(4))
 
-        shootBtn = makeSmallButton("SHOOT", "#16A34A") {
+        shootBtn = makeSmallButton("SHOOT", COLOR_GREEN) {
             fireShot()
         }.apply {
             setPadding(dp(14), dp(6), dp(14), dp(6))
             setTypeface(null, Typeface.BOLD)
+            background = shootBtnBgDrawable
         }
         bottom.addView(shootBtn, smallLp(0))
 
@@ -522,24 +597,10 @@ class ShotTimerService : AccessibilityService() {
 
     private fun hideOverlay() {
         cancelPendingShot()
-        targetView?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: Exception) {
-            }
-        }
-        floatShootView?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: Exception) {
-            }
-        }
-        controlView?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: Exception) {
-            }
-        }
+        targetView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+        floatShootView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+        controlView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+
         targetView = null
         floatShootView = null
         controlView = null
@@ -550,12 +611,13 @@ class ShotTimerService : AccessibilityService() {
         autoBadge = null
         modeBtn = null
         lockBtn = null
-        sizeDownBtn = null
-        sizeUpBtn = null
         collapseBtn = null
         closeBtn = null
         shootBtn = null
         presetButtons.clear()
+        presetBgDrawables.clear()
+        cachedGesture = null
+        cachedGestureValid = false
     }
 
     private fun toggleCollapsed() {
@@ -567,12 +629,9 @@ class ShotTimerService : AccessibilityService() {
     private fun applyCollapsedState() {
         val bar = controlView ?: return
         val expandedVisibility = if (isCollapsed) View.GONE else View.VISIBLE
-        val sizeVisibility = if (isCollapsed || isTargetLocked) View.GONE else View.VISIBLE
 
         modeBtn?.visibility = expandedVisibility
         msText?.visibility = expandedVisibility
-        sizeDownBtn?.visibility = sizeVisibility
-        sizeUpBtn?.visibility = sizeVisibility
         lockBtn?.visibility = expandedVisibility
         collapseBtn?.visibility = expandedVisibility
         closeBtn?.visibility = expandedVisibility
@@ -611,14 +670,10 @@ class ShotTimerService : AccessibilityService() {
             bar.background = null
         } else {
             bar.setPadding(dp(8), dp(6), dp(8), dp(6))
-            bar.background = GradientDrawable().apply {
-                setColor(Color.parseColor("#CC111827"))
-                cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), Color.parseColor("#44FFFFFF"))
-            }
+            bar.background = barBgDrawable
         }
 
-        updateAutoBadge()
+        updateBadge()
 
         if (!isCollapsed) {
             bar.measure(
@@ -637,6 +692,40 @@ class ShotTimerService : AccessibilityService() {
         }
     }
 
+    private fun createTargetDragListener(target: View): View.OnTouchListener {
+        var startX = 0
+        var startY = 0
+        var touchX = 0f
+        var touchY = 0f
+        return View.OnTouchListener { _, event ->
+            if (isTargetLocked) return@OnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = targetParams.x
+                    startY = targetParams.y
+                    touchX = event.rawX
+                    touchY = event.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    targetParams.x = startX + (event.rawX - touchX).toInt()
+                    targetParams.y = startY + (event.rawY - touchY).toInt()
+                    safeUpdateLayout(target, targetParams)
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    cachedGestureValid = false
+                    prefs.edit()
+                        .putInt(KEY_TARGET_X, targetParams.x)
+                        .putInt(KEY_TARGET_Y, targetParams.y)
+                        .apply()
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
     private fun createFloatShootTouchListener(view: TextView): View.OnTouchListener {
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         var startX = 0
@@ -647,7 +736,6 @@ class ShotTimerService : AccessibilityService() {
 
         return View.OnTouchListener { _, event ->
             if (!isTargetLocked) {
-                // Unlocked: drag rectangular button into place (between TIRO and CROSSOVER)
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         startX = floatShootParams.x
@@ -686,7 +774,6 @@ class ShotTimerService : AccessibilityService() {
                     else -> false
                 }
             } else {
-                // Locked: position fixed; quick tap fires timed shot after finger lifts
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         if (isFiring) return@OnTouchListener false
@@ -696,9 +783,10 @@ class ShotTimerService : AccessibilityService() {
                     }
                     MotionEvent.ACTION_UP -> {
                         isFloatShootPressed = false
-                        updateFloatShootAppearance()
                         if (!isFiring) {
                             fireShot()
+                        } else {
+                            updateFloatShootAppearance()
                         }
                         true
                     }
@@ -771,276 +859,139 @@ class ShotTimerService : AccessibilityService() {
         }
     }
 
-    private fun createTargetTouchListener(target: TargetRingView): View.OnTouchListener {
-        var startX = 0
-        var startY = 0
-        var touchX = 0f
-        var touchY = 0f
-        return View.OnTouchListener { _, event ->
-            if (!isTargetLocked) {
-                // Alignment mode: drag circle over TIRO button
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        startX = targetParams.x
-                        startY = targetParams.y
-                        touchX = event.rawX
-                        touchY = event.rawY
-                        true
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        targetParams.x = startX + (event.rawX - touchX).toInt()
-                        targetParams.y = startY + (event.rawY - touchY).toInt()
-                        safeUpdateLayout(target, targetParams)
-                        true
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        prefs.edit()
-                            .putInt(KEY_TARGET_X, targetParams.x)
-                            .putInt(KEY_TARGET_Y, targetParams.y)
-                            .apply()
-                        true
-                    }
-                    else -> false
-                }
-            } else {
-                // Locked + armed over TIRO: quick tap triggers the timed shot
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> !isFiring
-                    MotionEvent.ACTION_UP -> {
-                        if (autoDetectEnabled && isTiroVisible && !isFiring) {
-                            fireShot()
-                        }
-                        true
-                    }
-                    else -> false
-                }
-            }
-        }
-    }
-
     private fun toggleTargetLock() {
-        isTargetLocked = !isTargetLocked
-        isFloatShootPressed = false
-        lockBtn?.text = if (isTargetLocked) "MOVE" else "LOCK"
-        val sizeVisibility = if (isTargetLocked || isCollapsed) View.GONE else View.VISIBLE
-        sizeDownBtn?.visibility = sizeVisibility
-        sizeUpBtn?.visibility = sizeVisibility
-        applyTargetTouchState()
-        applyFloatShootState()
-    }
-
-    private fun applyTargetTouchState() {
         val tv = targetView ?: return
-        val shouldBeTouchable = when {
-            isFiring -> false
-            !isTargetLocked -> true
-            autoDetectEnabled && isTiroVisible -> true
-            else -> false
-        }
+        if (isFiring) return
 
-        val desiredVisibility = if (isFiring) View.GONE else View.VISIBLE
-        val visibilityChanged = tv.visibility != desiredVisibility
-        if (visibilityChanged) {
-            tv.visibility = desiredVisibility
-        }
-
-        val currentlyTouchable =
-            (targetParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
-        val flagsChanged = currentlyTouchable != shouldBeTouchable
-        if (flagsChanged) {
-            targetParams.flags = if (shouldBeTouchable) {
-                targetParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        if (!isTargetLocked) {
+            // Capture exact screen coordinates BEFORE hiding targetView
+            if (tv.width > 0 && tv.height > 0 && tv.visibility == View.VISIBLE) {
+                tv.getLocationOnScreen(locArray)
+                lockedCenterX = (locArray[0] + tv.width / 2f).coerceAtLeast(1f)
+                lockedCenterY = (locArray[1] + tv.height / 2f).coerceAtLeast(1f)
             } else {
-                targetParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                lockedCenterX = (targetParams.x + targetSizePx / 2f).coerceAtLeast(1f)
+                lockedCenterY = (targetParams.y + targetSizePx / 2f).coerceAtLeast(1f)
             }
-        }
 
-        if (flagsChanged || visibilityChanged) {
+            isTargetLocked = true
+            isFloatShootPressed = false
+            rebuildCachedGesture(lockedCenterX, lockedCenterY)
+
+            tv.visibility = View.GONE
+            targetParams.flags = targetParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             safeUpdateLayout(tv, targetParams)
-        }
-        tv.invalidate()
-        updateAutoBadge()
-    }
+            lockBtn?.text = "MOVE"
+        } else {
+            isTargetLocked = false
+            isFloatShootPressed = false
+            cachedGestureValid = false
 
-    private fun applyFloatShootState() {
-        val fs = floatShootView ?: return
-        val shouldBeTouchable = !isFiring
-        val currentlyTouchable =
-            (floatShootParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
-        if (currentlyTouchable != shouldBeTouchable) {
-            floatShootParams.flags = if (shouldBeTouchable) {
-                floatShootParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-            } else {
-                floatShootParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-            }
-            if (fs.isAttachedToWindow) {
-                safeUpdateLayout(fs, floatShootParams)
-            }
+            tv.visibility = View.VISIBLE
+            targetParams.flags = targetParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            safeUpdateLayout(tv, targetParams)
+            lockBtn?.text = "LOCK"
         }
+
         updateFloatShootAppearance()
+        updateBadge()
     }
 
-    private fun updateFloatShootAppearance() {
-        val fs = floatShootView ?: return
-        val radius = dp(8).toFloat()
-        val drawable = GradientDrawable().apply {
-            cornerRadius = radius
-            when {
-                isFiring -> {
-                    setColor(Color.parseColor("#E6D97706"))
-                    setStroke(dp(1), Color.parseColor("#CCFFFFFF"))
-                }
-                !isTargetLocked -> {
-                    setColor(Color.parseColor("#CC0284C7"))
-                    setStroke(
-                        dp(2),
-                        Color.parseColor("#7DD3FC"),
-                        dp(4).toFloat(),
-                        dp(3).toFloat()
-                    )
-                }
-                isFloatShootPressed -> {
-                    setColor(Color.parseColor("#FF22C55E"))
-                    setStroke(dp(1), Color.WHITE)
-                }
-                else -> {
-                    setColor(Color.parseColor("#BB16A34A"))
-                    setStroke(dp(1), Color.parseColor("#88FFFFFF"))
-                }
-            }
-        }
-        fs.text = when {
-            isFiring -> if (isHoldMode) "HOLD" else "TAP"
-            !isTargetLocked -> "✛ SHOOT"
-            else -> "SHOOT"
-        }
-        fs.background = drawable
+    private fun doesViewCoverPoint(view: View?, x: Float, y: Float): Boolean {
+        if (view == null || view.visibility != View.VISIBLE || !view.isAttachedToWindow) return false
+        view.getLocationOnScreen(locArray)
+        val left = locArray[0] - overlapPadPx
+        val top = locArray[1] - overlapPadPx
+        val right = locArray[0] + view.width + overlapPadPx
+        val bottom = locArray[1] + view.height + overlapPadPx
+        return x >= left && x <= right && y >= top && y <= bottom
     }
 
-    private fun flashBadge(text: String, color: String, durationMs: Long) {
-        clearFlashRunnable?.let { mainHandler.removeCallbacks(it) }
-        badgeFlashText = text
-        badgeFlashColor = color
-        val runnable = Runnable {
-            badgeFlashText = null
-            badgeFlashColor = null
-            clearFlashRunnable = null
-            updateAutoBadge()
+    private fun setWindowTouchable(
+        view: View,
+        params: WindowManager.LayoutParams,
+        touchable: Boolean
+    ): Boolean {
+        val currentlyTouchable =
+            (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
+        if (currentlyTouchable == touchable) return false
+        params.flags = if (touchable) {
+            params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        } else {
+            params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         }
-        clearFlashRunnable = runnable
-        mainHandler.postDelayed(runnable, durationMs)
-    }
-
-    private fun clearBadgeFlash() {
-        clearFlashRunnable?.let { mainHandler.removeCallbacks(it) }
-        clearFlashRunnable = null
-        badgeFlashText = null
-        badgeFlashColor = null
-    }
-
-    private fun updateAutoBadge() {
-        val badge = autoBadge ?: return
-        val flashText = badgeFlashText
-        val flashColor = badgeFlashColor
-        val (label, color) = when {
-            isFiring -> (if (isHoldMode) "HOLD" else "TAP") to "#D97706"
-            flashText != null && flashColor != null -> flashText to flashColor
-            !autoDetectEnabled -> "OFF" to "#4B5563"
-            !isTargetLocked -> "ALIGN" to "#0284C7"
-            isTiroVisible -> "TIRO" to "#16A34A"
-            else -> "PASS" to "#374151"
+        if (view.isAttachedToWindow) {
+            safeUpdateLayout(view, params)
         }
-        badge.text = label
-        badge.background = GradientDrawable().apply {
-            setColor(Color.parseColor(color))
-            cornerRadius = dp(if (isCollapsed) 10 else 5).toFloat()
-            if (isCollapsed) {
-                setStroke(dp(1), Color.parseColor("#88FFFFFF"))
-            }
-        }
-    }
-
-    private fun updatePresetButtons() {
-        for (preset in ShotPreset.entries) {
-            val btn = presetButtons[preset] ?: continue
-            val isSelected = preset == activePreset
-            btn.setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
-            btn.background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (isSelected) "#7C3AED" else "#374151"))
-                cornerRadius = dp(6).toFloat()
-                if (isSelected) {
-                    setStroke(dp(1), Color.parseColor("#C4B5FD"))
-                }
-            }
-        }
+        return true
     }
 
     private fun fireShot() {
-        val circle = getTargetCircleForDetection() ?: return
+        val tv = targetView ?: return
         if (isFiring) return
 
-        val cx = circle.cx.coerceAtLeast(1f)
-        val cy = circle.cy.coerceAtLeast(1f)
+        val cx: Float
+        val cy: Float
+        if (isTargetLocked) {
+            cx = lockedCenterX
+            cy = lockedCenterY
+        } else {
+            tv.getLocationOnScreen(locArray)
+            cx = (locArray[0] + tv.width / 2f).coerceAtLeast(1f)
+            cy = (locArray[1] + tv.height / 2f).coerceAtLeast(1f)
+        }
 
-        // Hide target and disable floating shoot touch BEFORE dispatchGesture so neither swallows its own press
+        val floatOverlaps = doesViewCoverPoint(floatShootView, cx, cy)
+        val barOverlaps = doesViewCoverPoint(controlView, cx, cy)
+        val needsDelay = !isTargetLocked || floatOverlaps || barOverlaps
+
+        val gesture = if (isTargetLocked && cachedGestureValid) {
+            cachedGesture ?: rebuildCachedGesture(cx, cy)
+        } else {
+            rebuildCachedGesture(cx, cy)
+        }
+
         isFiring = true
         isFloatShootPressed = false
         clearBadgeFlash()
-        setShootButtonColor("#D97706")
-        applyTargetTouchState()
-        applyFloatShootState()
 
-        val runnable = Runnable {
-            pendingShotRunnable = null
-            dispatchShotGesture(cx, cy)
-        }
-        pendingShotRunnable = runnable
-        mainHandler.postDelayed(runnable, PRE_DISPATCH_DELAY_MS)
-    }
-
-    private fun dispatchShotGesture(cx: Float, cy: Float) {
-        if (targetView == null) {
-            finishShotState()
+        if (!needsDelay) {
+            // Fast path: dispatch immediately with zero WindowManager layout calls beforehand
+            dispatchPreparedGesture(gesture)
+            updateFiringUi()
             return
         }
 
-        val gesture = if (isHoldMode) {
-            val path = Path().apply { moveTo(cx, cy) }
-            GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
-                .build()
-        } else {
-            val tapMs = 20L
-            val secondTapStart = durationMs.coerceAtLeast(tapMs + 20L)
-            val path1 = Path().apply { moveTo(cx, cy) }
-            val path2 = Path().apply { moveTo(cx, cy) }
-            GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path1, 0L, tapMs))
-                .addStroke(GestureDescription.StrokeDescription(path2, secondTapStart, tapMs))
-                .build()
+        if (!isTargetLocked) {
+            tv.visibility = View.GONE
+            targetParams.flags = targetParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            safeUpdateLayout(tv, targetParams)
         }
+        if (floatOverlaps) {
+            restoreFloatTouchAfterShot = floatShootView?.let { setWindowTouchable(it, floatShootParams, false) } == true
+        }
+        if (barOverlaps) {
+            restoreBarTouchAfterShot = controlView?.let { setWindowTouchable(it, controlParams, false) } == true
+        }
+        updateFiringUi()
 
-        shotDispatchStartMs = SystemClock.elapsedRealtime()
-        val accepted = dispatchGesture(
-            gesture,
-            object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    val elapsed = SystemClock.elapsedRealtime() - shotDispatchStartMs
-                    flashBadge("OK $elapsed", "#0D9488", 650L)
-                    finishShotState()
-                }
+        val runnable = Runnable {
+            pendingShotRunnable = null
+            if (targetView == null) {
+                finishShotState()
+                return@Runnable
+            }
+            dispatchPreparedGesture(gesture)
+        }
+        pendingShotRunnable = runnable
+        mainHandler.postDelayed(runnable, FALLBACK_DISPATCH_DELAY_MS)
+    }
 
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    val elapsed = SystemClock.elapsedRealtime() - shotDispatchStartMs
-                    flashBadge("C $elapsed", "#E11D48", 1200L)
-                    finishShotState()
-                }
-            },
-            null
-        )
-
+    private fun dispatchPreparedGesture(gesture: GestureDescription) {
+        shotDispatchStartNs = SystemClock.elapsedRealtimeNanos()
+        val accepted = dispatchGesture(gesture, gestureCallback, gestureHandler)
         if (!accepted) {
-            flashBadge("REJ", "#DC2626", 1200L)
+            flashBadge("REJ", COLOR_RED, ERR_FLASH_MS)
             finishShotState()
         }
     }
@@ -1048,9 +999,26 @@ class ShotTimerService : AccessibilityService() {
     private fun finishShotState() {
         isFiring = false
         isFloatShootPressed = false
-        setShootButtonColor("#16A34A")
-        applyTargetTouchState()
-        applyFloatShootState()
+
+        if (restoreFloatTouchAfterShot) {
+            restoreFloatTouchAfterShot = false
+            floatShootView?.let { setWindowTouchable(it, floatShootParams, true) }
+        }
+        if (restoreBarTouchAfterShot) {
+            restoreBarTouchAfterShot = false
+            controlView?.let { setWindowTouchable(it, controlParams, true) }
+        }
+        if (!isTargetLocked) {
+            targetView?.let { tv ->
+                tv.visibility = View.VISIBLE
+                targetParams.flags = targetParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                safeUpdateLayout(tv, targetParams)
+            }
+        }
+
+        shootBtnBgDrawable.setColor(COLOR_GREEN)
+        updateFloatShootAppearance()
+        updateBadge()
     }
 
     private fun cancelPendingShot() {
@@ -1059,33 +1027,115 @@ class ShotTimerService : AccessibilityService() {
         clearBadgeFlash()
         isFiring = false
         isFloatShootPressed = false
+        restoreFloatTouchAfterShot = false
+        restoreBarTouchAfterShot = false
     }
 
-    private fun setShootButtonColor(hexColor: String) {
-        shootBtn?.background = GradientDrawable().apply {
-            setColor(Color.parseColor(hexColor))
-            cornerRadius = dp(6).toFloat()
+    private fun updateFiringUi() {
+        shootBtnBgDrawable.setColor(COLOR_AMBER)
+        updateFloatShootAppearance()
+        updateBadge()
+    }
+
+    private fun updateFloatShootAppearance() {
+        val fs = floatShootView ?: return
+        when {
+            isFiring -> {
+                floatShootBgDrawable.setColor(COLOR_FLOAT_FIRING)
+                floatShootBgDrawable.setStroke(stroke1Px, COLOR_FLOAT_FIRING_STROKE)
+                fs.text = if (isHoldMode) "HOLD" else "TAP"
+            }
+            !isTargetLocked -> {
+                floatShootBgDrawable.setColor(COLOR_FLOAT_UNLOCKED)
+                floatShootBgDrawable.setStroke(stroke2Px, COLOR_FLOAT_UNLOCKED_STROKE, dashLenPx, dashGapPx)
+                fs.text = "✛ SHOOT"
+            }
+            isFloatShootPressed -> {
+                floatShootBgDrawable.setColor(COLOR_FLOAT_PRESSED)
+                floatShootBgDrawable.setStroke(stroke1Px, Color.WHITE)
+                fs.text = "SHOOT"
+            }
+            else -> {
+                floatShootBgDrawable.setColor(COLOR_FLOAT_LOCKED)
+                floatShootBgDrawable.setStroke(stroke1Px, COLOR_PILL_STROKE)
+                fs.text = "SHOOT"
+            }
+        }
+        if (fs.background !== floatShootBgDrawable) {
+            fs.background = floatShootBgDrawable
         }
     }
 
-    private fun makeOverlayParams(
-        width: Int,
-        height: Int,
-        x: Int,
-        y: Int,
-        touchable: Boolean
-    ): WindowManager.LayoutParams {
-        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-        if (!touchable) {
-            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+    private fun flashBadge(text: String, color: Int, durationMs: Long) {
+        mainHandler.removeCallbacks(clearFlashAction)
+        badgeFlashText = text
+        badgeFlashColor = color
+        clearFlashRunnable = clearFlashAction
+        mainHandler.postDelayed(clearFlashAction, durationMs)
+    }
+
+    private fun clearBadgeFlash() {
+        clearFlashRunnable?.let { mainHandler.removeCallbacks(it) }
+        clearFlashRunnable = null
+        badgeFlashText = null
+    }
+
+    private fun updateBadge() {
+        val badge = autoBadge ?: return
+        val flashText = badgeFlashText
+        val label: String
+        val color: Int
+        when {
+            isFiring -> {
+                label = if (isHoldMode) "HOLD" else "TAP"
+                color = COLOR_AMBER
+            }
+            flashText != null -> {
+                label = flashText
+                color = badgeFlashColor
+            }
+            isTargetLocked -> {
+                label = "READY"
+                color = COLOR_GREEN
+            }
+            else -> {
+                label = "ALIGN"
+                color = COLOR_SKY
+            }
         }
-        return WindowManager.LayoutParams(
+        badge.text = label
+        pillBgDrawable.setColor(color)
+        pillBgDrawable.cornerRadius = if (isCollapsed) pillCornerCollapsedPx else pillCornerExpandedPx
+        if (isCollapsed) {
+            pillBgDrawable.setStroke(stroke1Px, COLOR_PILL_STROKE)
+        } else {
+            pillBgDrawable.setStroke(0, Color.TRANSPARENT)
+        }
+    }
+
+    private fun updatePresetButtons() {
+        for (preset in ShotPreset.entries) {
+            val btn = presetButtons[preset] ?: continue
+            val bg = presetBgDrawables[preset] ?: continue
+            val isSelected = preset == activePreset
+            btn.setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
+            bg.setColor(if (isSelected) COLOR_PURPLE else COLOR_SLATE)
+            if (isSelected) {
+                bg.setStroke(stroke1Px, COLOR_PURPLE_STROKE)
+            } else {
+                bg.setStroke(0, Color.TRANSPARENT)
+            }
+        }
+    }
+
+    private fun makeOverlayParams(width: Int, height: Int, x: Int, y: Int): WindowManager.LayoutParams =
+        WindowManager.LayoutParams(
             width,
             height,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            flags,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -1096,7 +1146,6 @@ class ShotTimerService : AccessibilityService() {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
-    }
 
     private fun makeDragListener(
         view: View,
@@ -1138,7 +1187,7 @@ class ShotTimerService : AccessibilityService() {
         }
     }
 
-    private fun makeSmallButton(label: String, hexColor: String, onClick: () -> Unit): Button =
+    private fun makeSmallButton(label: String, color: Int, onClick: () -> Unit): Button =
         Button(this).apply {
             text = label
             isAllCaps = false
@@ -1152,7 +1201,7 @@ class ShotTimerService : AccessibilityService() {
             minimumHeight = 0
             setPadding(dp(7), dp(6), dp(7), dp(6))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor(hexColor))
+                setColor(color)
                 cornerRadius = dp(6).toFloat()
             }
             setOnClickListener { onClick() }
@@ -1166,32 +1215,17 @@ class ShotTimerService : AccessibilityService() {
             marginEnd = dp(endDp)
         }
 
-    private fun dp(value: Int): Int =
-        TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            value.toFloat(),
-            resources.displayMetrics
-        ).toInt()
+    private fun dp(value: Int): Int = (value * density + 0.5f).toInt()
 
-    private inner class TargetRingView(context: Context) : View(context) {
-        private val outerRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dp(3).toFloat()
-            color = Color.parseColor("#22C55E")
-        }
-        private val innerSamplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dp(2).toFloat()
-            color = Color.parseColor("#F97316")
-        }
+    private inner class TargetCrosshairView(context: Context) : View(context) {
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.parseColor("#2222C55E")
+            color = COLOR_TARGET_FILL
         }
-        private val faintLockedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = dp(1).toFloat()
-            color = Color.parseColor("#44EF4444")
+            strokeWidth = dp(2).toFloat()
+            color = COLOR_TARGET_RING
         }
         private val crossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -1200,24 +1234,12 @@ class ShotTimerService : AccessibilityService() {
         }
 
         override fun onDraw(canvas: Canvas) {
-            // Must draw nothing when locked + Auto-Detect ON so screen capture reads real pixels
-            if (isTargetLocked && autoDetectEnabled) return
-
             val cx = width / 2f
             val cy = height / 2f
             val r = minOf(width, height) / 2f - dp(2)
             if (r <= 0f) return
-
-            if (isTargetLocked) {
-                canvas.drawCircle(cx, cy, r, faintLockedPaint)
-                return
-            }
-
-            // Alignment guides: green ring = white outer ring sample, orange ring = basketball sample
             canvas.drawCircle(cx, cy, r, fillPaint)
-            canvas.drawCircle(cx, cy, r * 0.78f, outerRingPaint)
-            canvas.drawCircle(cx, cy, r * 0.30f, innerSamplePaint)
-
+            canvas.drawCircle(cx, cy, r, ringPaint)
             val cross = dp(7).toFloat()
             canvas.drawLine(cx - cross, cy, cx + cross, cy, crossPaint)
             canvas.drawLine(cx, cy - cross, cx, cy + cross, crossPaint)
